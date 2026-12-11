@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intentcompiler.local/schemas/evidence-pack.schema.json",
+  "title": "Evidence Pack",
+  "description": "一次意图执行产生的全部证据与工具调用记录。结论卡只能引用这里存在的证据。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "evidence_pack_id",
+    "intent_id",
+    "created_at",
+    "items",
+    "tool_calls",
+    "coverage"
+  ],
+  "properties": {
+    "schema_version": { "const": "0.1.0" },
+    "evidence_pack_id": { "type": "string", "pattern": "^evp_[a-z0-9_]+$" },
+    "intent_id": { "type": "string", "pattern": "^int_[a-z0-9_]+$" },
+    "created_at": { "type": "string", "format": "date-time" },
+    "items": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/evidence_item" }
+    },
+    "tool_calls": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/tool_call" }
+    },
+    "redactions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/redaction" }
+    },
+    "coverage": { "$ref": "#/$defs/coverage" },
+    "notes": { "type": "string", "maxLength": 2000 }
+  },
+  "$defs": {
+    "evidence_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "evidence_id",
+        "source_type",
+        "uri",
+        "retrieved_at",
+        "content_hash",
+        "excerpt",
+        "trust",
+        "ttl_s"
+      ],
+      "properties": {
+        "evidence_id": { "type": "string", "pattern": "^ev_[a-z0-9_]+$" },
+        "source_type": { "enum": ["file", "web", "api", "model_output", "human", "database"] },
+        "uri": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "maxLength": 300 },
+        "retrieved_at": { "type": "string", "format": "date-time" },
+        "published_at": { "type": "string", "format": "date-time" },
+        "content_hash": { "type": "string", "minLength": 8 },
+        "excerpt": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "full_ref": { "type": "string" },
+        "license": { "type": "string" },
+        "trust": { "enum": ["high", "medium", "low"] },
+        "ttl_s": { "type": "integer", "minimum": 0 },
+        "conflicts_with": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^ev_[a-z0-9_]+$" }
+        },
+        "notes": { "type": "string", "maxLength": 500 }
+      }
+    },
+    "tool_call": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "call_id",
+        "capability",
+        "status",
+        "latency_ms",
+        "cost_usd"
+      ],
+      "properties": {
+        "call_id": { "type": "string", "pattern": "^call_[a-z0-9_]+$" },
+        "capability": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*([.][a-z][a-z0-9_]*)+$"
+        },
+        "params_redacted": { "type": "object" },
+        "status": { "enum": ["ok", "error", "timeout", "denied", "partial"] },
+        "latency_ms": { "type": "integer", "minimum": 0 },
+        "cost_usd": { "type": "number", "minimum": 0 },
+        "error": { "type": "string" }
+      }
+    },
+    "redaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["field", "reason", "method"],
+      "properties": {
+        "field": { "type": "string" },
+        "reason": { "type": "string" },
+        "method": { "enum": ["mask", "hash", "remove", "localize"] }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requested", "returned", "missing"],
+      "properties": {
+        "requested": { "type": "integer", "minimum": 0 },
+        "returned": { "type": "integer", "minimum": 0 },
+        "missing": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}

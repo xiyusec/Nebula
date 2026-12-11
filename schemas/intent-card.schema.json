@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intentcompiler.local/schemas/intent-card.schema.json",
+  "title": "Intent Card",
+  "description": "小模型唯一允许产出的意图结构化结果。只描述意图、约束与路由，不得写入事实性结论。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "intent_id",
+    "created_at",
+    "raw_intent",
+    "normalized_goal",
+    "intent_type",
+    "constraints",
+    "success_criteria",
+    "clarification_needed"
+  ],
+  "properties": {
+    "schema_version": { "const": "0.1.0" },
+    "intent_id": { "type": "string", "pattern": "^int_[a-z0-9_]+$" },
+    "created_at": { "type": "string", "format": "date-time" },
+    "raw_intent": { "type": "string", "minLength": 1, "maxLength": 4000 },
+    "normalized_goal": { "type": "string", "minLength": 1, "maxLength": 500 },
+    "intent_type": {
+      "enum": [
+        "retrieve",
+        "verify",
+        "summarize",
+        "write",
+        "analyze_code",
+        "organize",
+        "compare",
+        "monitor",
+        "clarify"
+      ]
+    },
+    "entities": {
+      "type": "array",
+      "maxItems": 32,
+      "items": { "$ref": "#/$defs/entity" }
+    },
+    "constraints": { "$ref": "#/$defs/constraints" },
+    "success_criteria": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "ambiguities": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "$ref": "#/$defs/ambiguity" }
+    },
+    "candidate_methods": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "$ref": "#/$defs/method_ref" }
+    },
+    "clarification_needed": { "type": "boolean" },
+    "routing_confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "notes": { "type": "string", "maxLength": 1000 }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "clarification_needed": { "const": true } },
+        "required": ["clarification_needed"]
+      },
+      "then": {
+        "properties": { "ambiguities": { "minItems": 1 } }
+      }
+    }
+  ],
+  "$defs": {
+    "entity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "value"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "type": {
+          "enum": [
+            "person",
+            "file",
+            "directory",
+            "url",
+            "topic",
+            "time",
+            "organization",
+            "code_symbol",
+            "other"
+          ]
+        },
+        "value": { "type": "string" },
+        "resolved": { "type": "boolean" }
+      }
+    },
+    "method_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method_id", "score"],
+      "properties": {
+        "method_id": { "type": "string", "pattern": "^m_[a-z0-9_]+$" },
+        "version": { "type": "string", "pattern": "^[0-9]+[.][0-9]+[.][0-9]+$" },
+        "score": { "type": "number", "minimum": 0, "maximum": 1 },
+        "reason": { "type": "string", "maxLength": 300 }
+      }
+    },
+    "ambiguity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question", "blocking"],
+      "properties": {
+        "question": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "options": {
+          "type": "array",
+          "maxItems": 6,
+          "items": { "type": "string" }
+        },
+        "blocking": { "type": "boolean" }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_cloud_calls", "max_cost_usd", "max_latency_s"],
+      "properties": {
+        "max_cloud_calls": { "type": "integer", "minimum": 0 },
+        "max_cost_usd": { "type": "number", "minimum": 0 },
+        "max_latency_s": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "privacy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sensitivity", "local_only", "redact_before_cloud"],
+      "properties": {
+        "sensitivity": { "enum": ["public", "internal", "personal", "sensitive"] },
+        "local_only": { "type": "boolean" },
+        "redact_before_cloud": { "type": "boolean" }
+      }
+    },
+    "time_window": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "from": { "type": "string", "format": "date-time" },
+        "to": { "type": "string", "format": "date-time" }
+      }
+    },
+    "constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["budget", "privacy", "forbidden"],
+      "properties": {
+        "budget": { "$ref": "#/$defs/budget" },
+        "privacy": { "$ref": "#/$defs/privacy" },
+        "forbidden": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "time_window": { "$ref": "#/$defs/time_window" },
+        "allowed_sources": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}

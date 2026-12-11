@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intentcompiler.local/schemas/method-card.schema.json",
+  "title": "Method Card",
+  "description": "Agent 的长期记忆单元。方法层永不压缩；每次变更必须留痕，写入需走候选-沙盒-评审-试用-转正。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "method_id",
+    "version",
+    "status",
+    "title",
+    "domain",
+    "summary",
+    "applicability",
+    "preconditions",
+    "steps",
+    "required_capabilities",
+    "success_cases",
+    "failure_cases",
+    "metrics",
+    "validation",
+    "permissions",
+    "provenance",
+    "changelog"
+  ],
+  "properties": {
+    "schema_version": { "const": "0.1.0" },
+    "method_id": { "type": "string", "pattern": "^m_[a-z0-9_]+$" },
+    "version": { "type": "string", "pattern": "^[0-9]+[.][0-9]+[.][0-9]+$" },
+    "status": {
+      "enum": ["candidate", "sandbox", "trial", "active", "deprecated", "blocked"]
+    },
+    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "domain": {
+      "enum": [
+        "local_files",
+        "personal_info",
+        "web",
+        "search",
+        "verification",
+        "writing",
+        "translation",
+        "code",
+        "privacy",
+        "meta"
+      ]
+    },
+    "summary": { "type": "string", "minLength": 1, "maxLength": 500 },
+    "applicability": { "$ref": "#/$defs/applicability" },
+    "preconditions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 12,
+      "items": { "$ref": "#/$defs/step" }
+    },
+    "required_capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 12,
+      "items": { "$ref": "#/$defs/capability_id" }
+    },
+    "success_cases": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "failure_cases": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "metrics": { "$ref": "#/$defs/metrics" },
+    "validation": { "$ref": "#/$defs/validation" },
+    "permissions": { "$ref": "#/$defs/permissions" },
+    "provenance": { "$ref": "#/$defs/provenance" },
+    "changelog": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/changelog_entry" }
+    }
+  },
+  "$defs": {
+    "applicability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenarios", "triggers", "not_for"],
+      "properties": {
+        "scenarios": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "triggers": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "not_for": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["step_id", "action", "capability", "output", "on_failure"],
+      "properties": {
+        "step_id": { "type": "string", "pattern": "^s[0-9]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "capability": { "$ref": "#/$defs/capability_id" },
+        "input": { "type": "object" },
+        "output": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "on_failure": { "type": "string", "minLength": 1, "maxLength": 300 }
+      }
+    },
+    "capability_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*([.][a-z][a-z0-9_]*)+$"
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cost_usd_avg", "latency_s_avg", "risk_level", "base_confidence"],
+      "properties": {
+        "cost_usd_avg": { "type": "number", "minimum": 0 },
+        "latency_s_avg": { "type": "number", "minimum": 0 },
+        "risk_level": { "enum": ["low", "medium", "high"] },
+        "base_confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sandbox_runs", "reviewer", "approved_at", "bootstrap"],
+      "properties": {
+        "sandbox_runs": { "type": "integer", "minimum": 0 },
+        "replay_score": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "reviewer": { "type": "string", "minLength": 1 },
+        "approved_at": { "type": "string", "format": "date-time" },
+        "bootstrap": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 500 }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scopes", "data_classes", "writes_external"],
+      "properties": {
+        "scopes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "enum": [
+              "fs:read",
+              "fs:write",
+              "fs:delete",
+              "net:read",
+              "net:write",
+              "proc:exec",
+              "model:local",
+              "model:cloud",
+              "store:read",
+              "store:write",
+              "human:ask"
+            ]
+          }
+        },
+        "data_classes": {
+          "type": "array",
+          "items": { "enum": ["public", "internal", "personal", "sensitive"] }
+        },
+        "writes_external": { "type": "boolean" }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["author", "created_at"],
+      "properties": {
+        "author": { "type": "string", "minLength": 1 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "source_intent_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^int_[a-z0-9_]+$" }
+        },
+        "parent_method": { "type": ["string", "null"] },
+        "review_notes": { "type": "string", "maxLength": 500 }
+      }
+    },
+    "changelog_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "date", "change"],
+      "properties": {
+        "version": { "type": "string", "pattern": "^[0-9]+[.][0-9]+[.][0-9]+$" },
+        "date": { "type": "string", "format": "date" },
+        "change": { "type": "string", "minLength": 1, "maxLength": 300 }
+      }
+    }
+  }
+}

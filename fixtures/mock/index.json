@@ -1,0 +1,46 @@
+{
+  "results": [
+    {
+      "title": "Sleep disorders and risk of dementia: a systematic review and meta-analysis",
+      "url": "https://pubmed.ncbi.nlm.nih.gov/example-review",
+      "content": "系统综述纳入 32 项观察性研究，睡眠不足与全因痴呆风险升高相关（汇总 HR 1.20，95% CI 1.08-1.33），但研究异质性较高，无法确定因果方向。",
+      "published_at": "2023-05-01",
+      "score": 0.95
+    },
+    {
+      "title": "Short sleep duration and incident dementia: a prospective cohort study",
+      "url": "https://www.nature.com/example-cohort",
+      "content": "前瞻性队列（n=8,412，随访 12 年）显示短睡眠组痴呆发生率更高；调整年龄、教育和心血管因素后关联减弱但仍存在，不能排除反向因果。",
+      "published_at": "2021-09-15",
+      "score": 0.9
+    },
+    {
+      "title": "Dementia fact sheet",
+      "url": "https://www.who.int/news-room/fact-sheets/dementia",
+      "content": "世卫组织指出，现有证据支持多种危险因素与痴呆风险相关，但没有足够证据证明单一因素直接导致痴呆。",
+      "published_at": "2024-06-01",
+      "score": 0.86
+    },
+    {
+      "title": "睡不够会显著增加阿尔茨海默病风险？",
+      "url": "https://news.example/health/sleep-alzheimer",
+      "content": "文章称“睡不够会显著增加阿尔茨海默病风险”，引用一项未具名研究，没有给出样本量、效应量或原文链接。",
+      "published_at": "2026-11-20",
+      "score": 0.62
+    },
+    {
+      "title": "睡眠不足是阿尔茨海默病的头号元凶",
+      "url": "https://healthblog.example/sleep",
+      "content": "博客声称只要每天睡少于 7 小时就一定会得阿尔茨海默病，全文没有引用任何研究。",
+      "published_at": "2025-02-10",
+      "score": 0.3
+    }
+  ],
+  "pages": {
+    "https://pubmed.ncbi.nlm.nih.gov/example-review": "pubmed_review.txt",
+    "https://www.nature.com/example-cohort": "cohort.txt",
+    "https://www.who.int/news-room/fact-sheets/dementia": "who.txt",
+    "https://news.example/health/sleep-alzheimer": "news.txt",
+    "https://healthblog.example/sleep": "blog.txt"
+  }
+}

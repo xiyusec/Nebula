@@ -1,0 +1,100 @@
+{
+  "schema_version": "0.1.0",
+  "evidence_pack_id": "evp_20261211_sleep_ad",
+  "intent_id": "int_20261211_sleep_ad",
+  "created_at": "2026-12-11T09:04:30Z",
+  "items": [
+    {
+      "evidence_id": "ev_pubmed_review",
+      "source_type": "web",
+      "uri": "https://pubmed.ncbi.nlm.nih.gov/example-review",
+      "retrieved_at": "2026-12-11T09:02:00Z",
+      "published_at": "2023-05-01T00:00:00Z",
+      "content_hash": "sha256:9f2c1a7d4b8e0c3a",
+      "excerpt": "系统综述纳入 32 项观察性研究，睡眠不足与痴呆风险升高相关（汇总 HR 1.20，95% CI 1.08-1.33），但研究间异质性较高，因果方向无法确定。",
+      "full_ref": "local://evidence/ev_pubmed_review.html",
+      "license": "CC BY 4.0",
+      "trust": "high",
+      "ttl_s": 7776000,
+      "conflicts_with": [],
+      "notes": "仅摘要可访问，全文在付费墙后"
+    },
+    {
+      "evidence_id": "ev_cohort",
+      "source_type": "web",
+      "uri": "https://www.nature.com/example-cohort",
+      "retrieved_at": "2026-12-11T09:02:40Z",
+      "published_at": "2021-09-15T00:00:00Z",
+      "content_hash": "sha256:1b7e5d9a2c4f8e06",
+      "excerpt": "前瞻性队列（n=8,412，随访 12 年）发现短睡眠时长组痴呆发生率较高，调整年龄、教育、心血管因素后关联减弱但仍存在。",
+      "full_ref": "local://evidence/ev_cohort.html",
+      "license": "subscription",
+      "trust": "high",
+      "ttl_s": 7776000,
+      "conflicts_with": [],
+      "notes": "观察性设计，不能排除反向因果"
+    },
+    {
+      "evidence_id": "ev_news",
+      "source_type": "web",
+      "uri": "https://example.com/health/sleep-alzheimer",
+      "retrieved_at": "2026-12-11T09:03:10Z",
+      "published_at": "2026-11-20T00:00:00Z",
+      "content_hash": "sha256:6d0a3c8b1f9e2a75",
+      "excerpt": "文章称“睡不够会显著增加阿尔茨海默病风险”，引用了一项未具名的研究，未给样本量、效应量或原文链接。",
+      "full_ref": "local://evidence/ev_news.html",
+      "license": "all-rights-reserved",
+      "trust": "low",
+      "ttl_s": 86400,
+      "conflicts_with": ["ev_pubmed_review"],
+      "notes": "自媒体转载，缺少原始出处"
+    }
+  ],
+  "tool_calls": [
+    {
+      "call_id": "call_web_search",
+      "capability": "web.search",
+      "params_redacted": { "query": "sleep deprivation Alzheimer risk systematic review" },
+      "status": "ok",
+      "latency_ms": 1180,
+      "cost_usd": 0.004
+    },
+    {
+      "call_id": "call_fetch_review",
+      "capability": "web.fetch",
+      "params_redacted": { "url": "https://pubmed.ncbi.nlm.nih.gov/example-review" },
+      "status": "ok",
+      "latency_ms": 840,
+      "cost_usd": 0
+    },
+    {
+      "call_id": "call_fetch_news",
+      "capability": "web.fetch",
+      "params_redacted": { "url": "https://example.com/health/sleep-alzheimer" },
+      "status": "ok",
+      "latency_ms": 620,
+      "cost_usd": 0
+    },
+    {
+      "call_id": "call_credibility",
+      "capability": "verify.credibility",
+      "params_redacted": { "domain": "example.com" },
+      "status": "ok",
+      "latency_ms": 45,
+      "cost_usd": 0
+    }
+  ],
+  "redactions": [
+    {
+      "field": "notes.personal_sleep_log",
+      "reason": "个人健康数据，不上传云端",
+      "method": "localize"
+    }
+  ],
+  "coverage": {
+    "requested": 6,
+    "returned": 3,
+    "missing": ["综述全文（付费墙）", "作者利益冲突声明", "原始队列研究数据"]
+  },
+  "notes": "预算内完成 4 次调用；因全文不可得，结论标记为 partial。"
+}

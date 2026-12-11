@@ -1,0 +1,169 @@
+# IntentCompiler · XiyuAgent
+
+意图编译器：把一句话意图编译成**可审计的能力调用链**，返回带证据、时效、置信度、可执行选项与申诉入口的结论卡。
+
+> 小模型做脑，方法卡做记忆，云端做外援，验证器做守门人，人类做价值判断。
+
+## 当前状态
+
+v0.1 已打通**核验垂直链路**：
+
+```text
+意图 → 意图卡 → 规则路由 → 预算/隐私闸门
+     → Tavily 搜索 + 抓取（或离线样例）
+     → 证据包 → Ollama 核验 → 结论卡
+     → runs/<trace>/ 下的完整审计产物
+```
+
+- 推理：Ollama，默认 `qwen3.5:4b`，16k 上下文，JSON Schema 约束解码
+- 搜索/抓取：Tavily（一个 Key 覆盖 search + extract）
+- UI：CLI
+- 其他意图类型暂未接入执行器；`run` 只接受 `verify` 类任务
+
+## 快速开始
+
+### 1. 启动 Ollama
+
+```bash
+ollama serve                 # 如果还没作为后台服务运行
+ollama pull qwen3.5:4b       # 24GB 内存可跑；也可换 qwen3.5:8b 等
+```
+
+### 2. 配置搜索
+
+```bash
+export TAVILY_API_KEY=tvly-...   # https://tavily.com 申请，有免费额度
+```
+
+没有 Key 时可以用离线样例验证链路（LLM 仍然需要 Ollama）：
+
+```bash
+python3 -m intentcompiler run "睡眠不足会显著增加阿尔茨海默病风险" --provider mock
+```
+
+### 3. 自检与运行
+
+```bash
+python3 -m intentcompiler doctor
+python3 -m intentcompiler run "睡眠不足会显著增加阿尔茨海默病风险"
+python3 -m intentcompiler run "睡眠不足会显著增加阿尔茨海默病风险" --json
+```
+
+常用参数：
+
+```text
+--provider tavily|mock     搜索/抓取来源
+--model qwen3.5:4b         覆盖模型
+--local-only               禁止云端调用（只能配合 mock）
+--max-cloud-calls 6        云端调用次数上限
+--max-cost 0.05            云端成本上限（美元）
+--max-sources 4            最多抓取几个来源
+--yes                      高风险方法自动批准
+--json                     只输出结论卡 JSON
+```
+
+## 为什么选 Tavily
+
+- 一个 Key 同时提供 `search` 和 `extract`，适合先跑通链路。
+- 返回结构简单，按 credits 计费，免费额度够 MVP 评测。
+- Provider 在 `intentcompiler/providers.py` 后面可替换；能力注册表不绑死厂商。后续换 Brave/Serper/自建抓取时，只需要实现 `search` / `extract` 两个方法。
+
+## 运行产物
+
+每次运行生成一个目录：
+
+```text
+runs/20261211T093000123456Z_int_20261211_ab12cd/
+├── intent.json        # 小模型编译出的意图卡
+├── evidence.json      # 证据包 + 工具调用账本 + 覆盖缺口
+├── conclusion.json    # 结论卡（已过 Schema 与引用检查）
+├── report.md          # 人读版报告
+├── trace.jsonl        # 追加式执行轨迹
+└── raw/               # 抓取到的原文，按 ev_*.txt 保存
+```
+
+## 目录
+
+```text
+.
+├── intentcompiler/
+│   ├── cli.py                 # CLI：doctor / methods / run
+│   ├── config.py              # 环境变量与默认配置
+│   ├── llm.py                 # Ollama + JSON Schema 约束解码
+│   ├── providers.py           # Tavily / 离线 mock
+│   ├── routing.py             # 方法卡加载与规则路由
+│   ├── policy.py              # 预算、隐私、审批闸门
+│   ├── redact.py              # 云端前 PII 脱敏
+│   ├── prompts.py             # 提示词与解码 Schema
+│   ├── schema.py              # 零依赖 JSON Schema 子集校验器
+│   ├── storage.py             # run 目录与 trace
+│   └── pipeline/verify.py     # 核验垂直链路
+├── schemas/                   # 4 张契约卡
+├── methods/seed/              # 30 张种子方法卡（JSONL）
+├── capabilities/registry.json # 30 个能力
+├── fixtures/mock/             # 离线搜索/抓取样例
+├── examples/                  # 意图→证据→结论示例
+├── tests/                     # 路由、预算、脱敏、端到端
+├── scripts/validate.py        # 契约与治理校验
+├── docs/agent-definition-card.md
+└── runs/                      # 运行产物（gitignore）
+```
+
+## 契约与治理
+
+| 卡 | 谁产出 | 核心不变量 |
+| --- | --- | --- |
+| 意图卡 | 规划脑 | 只含意图/约束/候选方法，不含事实 |
+| 证据包 | 工具层 | 每条证据有来源、哈希、时间、TTL |
+| 结论卡 | 验证器 + 小模型 | supported/conflicting 主张必须引用存在的证据 |
+| 方法卡 | 人 / 提案器 | 有适用边界、失败案例、版本与审批状态 |
+
+已写入校验器的规则：
+
+- `active` 方法必须有沙盒记录、非 bootstrap、人工评审通过。
+- 种子卡禁止外部写；当前 28 张 `trial`、2 张 `candidate`，没有 `active`。
+- 方法步骤使用的能力必须注册，且出现在 `required_capabilities` 中。
+- 结论证据引用、冲突引用、方法版本必须解析到真实对象。
+- `partial / blocked / needs_clarification` 必须列出缺口。
+- 结论审计至少记录一个模型；脱敏动作必须留痕。
+
+## 种子方法卡
+
+共 30 张，覆盖 local_files 5、personal_info 1、web 2、search 3、verification 6、writing 3、translation 1、code 5、privacy 1、meta 3。
+
+种子文件是一行一张卡的 JSONL；`python3 scripts/validate.py --split` 可导出每卡一个 JSON。
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v   # 14 项，离线，不需要 Ollama/Tavily
+python3 scripts/validate.py                # 契约、示例、30 张卡、交叉引用
+```
+
+端到端测试用 `FakeLLM` 注入确定性的意图与核验结果，用 `fixtures/mock` 模拟搜索/抓取，验证：
+
+- 路由把 `m_claim_verify` 排在 verify 类任务首位
+- 预算与 `local_only` 闸门
+- PII 脱敏
+- 证据包/结论卡 Schema
+- 引用覆盖率、冲突状态、审计产物落盘
+- 无证据时返回 `blocked` 而不是编造
+
+## 已知限制
+
+- **只实现核验链路**：写成“整理文件”“解释代码”会被拒绝，路由与方法卡已就位，执行器尚未泛化。
+- **方法卡用于路由与审计**：v0.1 不是通用方法解释器，核验步骤在 `pipeline/verify.py` 中显式实现。
+- **澄清不自动合并**：意图有阻塞歧义时退出并打印问题，需要用户改写后重跑。
+- **规则路由**：暂用领域/关键词/模型候选打分，未上向量检索。
+- **mock 只替代搜索/抓取**：LLM 仍需 Ollama；没有 `--llm mock`。
+- **结论未经人工复核**：置信度是启发式，不是统计校准。
+
+## 下一步
+
+1. 用 20 条真实核验任务评测意图准确率、路由命中率、引用覆盖率、成本与延迟。
+2. 把方法卡步骤变成可执行模板（`input` 参数绑定），做通用 `MethodRunner`。
+3. 加 `rerun`/`replay` 命令，从 trace 复现一次运行。
+4. 方法卡检索从规则打分升级到 FTS5 + 向量召回。
+5. 接入 `m_draft` / `m_citation`，把结论卡变成带引用初稿。
+
+配置项与设计口径见 [`docs/agent-definition-card.md`](docs/agent-definition-card.md)。

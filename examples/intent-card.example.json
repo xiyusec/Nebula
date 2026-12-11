@@ -1,0 +1,65 @@
+{
+  "schema_version": "0.1.0",
+  "intent_id": "int_20261211_sleep_ad",
+  "created_at": "2026-12-11T09:00:00Z",
+  "raw_intent": "帮我核实这篇文章说的“睡眠不足会显著增加阿尔茨海默病风险”靠不靠谱，给我结论、证据和下一步建议。只查公开来源，别上传我的笔记，20 分钟内完成。",
+  "normalized_goal": "核实“睡眠不足显著增加阿尔茨海默病风险”这一主张，给出带证据与置信度的结论及可执行选项",
+  "intent_type": "verify",
+  "entities": [
+    { "name": "睡眠不足", "type": "topic", "value": "sleep deprivation" },
+    { "name": "阿尔茨海默病", "type": "topic", "value": "Alzheimer's disease" },
+    {
+      "name": "待核实文章",
+      "type": "url",
+      "value": "https://example.com/health/sleep-alzheimer",
+      "resolved": true
+    }
+  ],
+  "constraints": {
+    "budget": {
+      "max_cloud_calls": 6,
+      "max_cost_usd": 0.05,
+      "max_latency_s": 1200
+    },
+    "privacy": {
+      "sensitivity": "personal",
+      "local_only": false,
+      "redact_before_cloud": true
+    },
+    "forbidden": [
+      "引用未标注来源的二手摘要",
+      "把个人笔记原文上传到云端",
+      "给出医疗诊断或用药建议"
+    ],
+    "time_window": {
+      "from": "2020-01-01T00:00:00Z",
+      "to": "2026-12-11T00:00:00Z"
+    },
+    "allowed_sources": [
+      "pubmed.ncbi.nlm.nih.gov",
+      "nature.com",
+      "who.int",
+      "example.com"
+    ]
+  },
+  "success_criteria": [
+    "每条结论都能回溯到证据",
+    "标注证据时效、研究类型与利益冲突",
+    "明确区分相关性证据与因果性结论",
+    "给出至少一个低风险可执行选项"
+  ],
+  "ambiguities": [
+    {
+      "question": "“显著”按统计显著性还是效应量判断？",
+      "options": ["p<0.05", "效应量大小", "两者都要"],
+      "blocking": false
+    }
+  ],
+  "candidate_methods": [
+    { "method_id": "m_claim_verify", "version": "0.1.0", "score": 0.93 },
+    { "method_id": "m_cross_check", "version": "0.1.0", "score": 0.88 },
+    { "method_id": "m_source_credibility", "version": "0.1.0", "score": 0.76 }
+  ],
+  "clarification_needed": false,
+  "routing_confidence": 0.89
+}

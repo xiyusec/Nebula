@@ -1,0 +1,116 @@
+{
+  "schema_version": "0.1.0",
+  "conclusion_id": "con_20261211_sleep_ad",
+  "intent_id": "int_20261211_sleep_ad",
+  "created_at": "2026-12-11T09:05:00Z",
+  "status": "partial",
+  "conclusion": "现有高质量观察性证据支持“睡眠不足与阿尔茨海默病风险升高相关”，但不足以支持“显著增加”所暗示的强因果结论。待核实文章将相关性表述为确定性风险，且未给出原始研究出处，应降权引用。",
+  "claims": [
+    {
+      "claim_id": "c1",
+      "text": "多项观察性研究与系统综述显示，睡眠不足与阿尔茨海默病/痴呆风险升高存在关联。",
+      "status": "supported",
+      "confidence": 0.8,
+      "evidence_refs": ["ev_pubmed_review", "ev_cohort"]
+    },
+    {
+      "claim_id": "c2",
+      "text": "现有证据不足以证明睡眠不足会直接导致阿尔茨海默病；反向因果与混杂因素尚未排除。",
+      "status": "supported",
+      "confidence": 0.82,
+      "evidence_refs": ["ev_pubmed_review"]
+    },
+    {
+      "claim_id": "c3",
+      "text": "“睡眠不足会显著增加患病风险”这一强因果表述与证据存在冲突：综述仅支持弱到中等关联，新闻文章未提供可核验的原始出处。",
+      "status": "conflicting",
+      "confidence": 0.72,
+      "evidence_refs": ["ev_pubmed_review", "ev_news"]
+    }
+  ],
+  "confidence": {
+    "overall": 0.74,
+    "basis": "系统综述与前瞻性队列方向一致，但全文与利益冲突声明缺失，且均为观察性设计。",
+    "calibration": "reasonable"
+  },
+  "freshness": {
+    "as_of": "2026-12-11T09:05:00Z",
+    "ttl_s": 7776000,
+    "stale": false,
+    "note": "建议 90 天后复查是否出现新的大型队列或干预研究。"
+  },
+  "assumptions": [
+    "“睡眠不足”按原文语境理解为长期短睡眠，而非单次熬夜。",
+    "风险指全因痴呆或阿尔茨海默病，未区分亚型。"
+  ],
+  "conflicts": [
+    {
+      "topic": "相关性表述 vs 因果性表述",
+      "positions": [
+        { "claim_id": "c1", "evidence_refs": ["ev_pubmed_review", "ev_cohort"] },
+        { "claim_id": "c3", "evidence_refs": ["ev_news"] }
+      ],
+      "resolution": "以系统综述和队列研究的关联性结论为准；新闻表述因缺少原始出处降权，不作为结论依据。",
+      "unresolved": true
+    }
+  ],
+  "gaps": [
+    "综述全文与作者利益冲突声明不可得（付费墙）",
+    "缺少随机对照或孟德尔随机化证据来支持因果推断"
+  ],
+  "options": [
+    {
+      "label": "采用谨慎表述",
+      "description": "在写作中使用“与风险升高相关”，并引用系统综述与队列研究。",
+      "action": "调用 m_draft + m_citation，用证据包生成带引用的段落。",
+      "cost_estimate": "本地生成，约 5 秒",
+      "risk": "low",
+      "requires_approval": false
+    },
+    {
+      "label": "继续查证因果证据",
+      "description": "补充检索孟德尔随机化研究与综述全文，确认是否存在因果支持。",
+      "action": "扩大检索式，追加 2-3 次云端检索；预算上限 0.02 美元。",
+      "cost_estimate": "约 0.02 美元 / 10 分钟",
+      "risk": "low",
+      "requires_approval": false
+    },
+    {
+      "label": "纳入个人睡眠记录",
+      "description": "把睡眠时长作为个人观察项记录两周，仅作自我跟踪，不用于医疗判断。",
+      "action": "创建本地记录模板，数据不出本机；异常时建议咨询医生。",
+      "cost_estimate": "本地操作，无云端成本",
+      "risk": "medium",
+      "requires_approval": true
+    }
+  ],
+  "appeal": {
+    "channel": "本地审计日志 + 人工复核队列",
+    "instructions": "若结论与你的判断不符，用 audit.trace_id 打开证据包，标记具体 claim_id 并附反例来源；系统生成复核任务，不会直接改写原结论。",
+    "deadline_days": 30
+  },
+  "audit": {
+    "trace_id": "trc_20261211_sleep_ad",
+    "evidence_pack_id": "evp_20261211_sleep_ad",
+    "method_cards": [
+      { "method_id": "m_claim_verify", "version": "0.1.0" },
+      { "method_id": "m_cross_check", "version": "0.1.0" },
+      { "method_id": "m_source_credibility", "version": "0.1.0" }
+    ],
+    "models": [
+      {
+        "role": "planner",
+        "name": "qwen3-4b-instruct",
+        "quant": "q4_k_m"
+      },
+      {
+        "role": "verifier",
+        "name": "qwen3-4b-instruct",
+        "quant": "q4_k_m"
+      }
+    ],
+    "redactions_applied": true,
+    "replayable": true
+  },
+  "value_judgment_deferred": true
+}

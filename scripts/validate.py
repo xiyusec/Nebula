@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Validate IntentCompiler contracts and seed method cards.
+
+Zero required dependencies. If `jsonschema` is installed it is used;
+otherwise the bundled schema_lite validator handles the keyword subset.
+
+Usage:
+    python3 scripts/validate.py
+    python3 scripts/validate.py --split   # also write methods/seed/cards/*.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from intentcompiler.schema import (  # noqa: E402
+    SchemaError,
+    Validator as LiteValidator,
+    load_json,
+    load_jsonl,
+)
+
+try:
+    import jsonschema
+    from jsonschema import FormatChecker
+
+    HAS_JSONSCHEMA = True
+except ImportError:  # pragma: no cover - environment dependent
+    HAS_JSONSCHEMA = False
+
+CHECKS = 0
+ERRORS: list[str] = []
+
+CAPABILITY_PATTERN = re.compile(r"^[a-z][a-z0-9]*([.][a-z][a-z0-9_]*)+$")
+METHOD_PATTERN = re.compile(r"^m_[a-z0-9_]+$")
+
+
+def ok(message: str) -> None:
+    global CHECKS
+    CHECKS += 1
+    print(f"  [ok]   {message}")
+
+
+def fail(message: str) -> None:
+    global CHECKS
+    CHECKS += 1
+    ERRORS.append(message)
+    print(f"  [FAIL] {message}")
+
+
+def check(instance, schema: dict, label: str) -> bool:
+    try:
+        if HAS_JSONSCHEMA:
+            validator = jsonschema.Draft202012Validator(
+                schema, format_checker=FormatChecker()
+            )
+            errors = sorted(
+                validator.iter_errors(instance), key=lambda err: list(err.path)
+            )
+            if errors:
+                for err in errors:
+                    location = "$" + "".join(f"[{part!r}]" for part in err.path)
+                    fail(f"{label}: {location}: {err.message}")
+                return False
+        else:
+            LiteValidator(schema).validate(instance)
+        ok(label)
+        return True
+    except SchemaError as exc:
+        fail(f"{label}: {exc}")
+        return False
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--split",
+        action="store_true",
+        help="write each seed card to methods/seed/cards/<method_id>.json",
+    )
+    args = parser.parse_args()
+
+    print(
+        "validator: "
+        + ("jsonschema" if HAS_JSONSCHEMA else "bundled schema_lite (no deps)")
+    )
+
+    # ---- schemas ---------------------------------------------------------
+    print("\n[1/6] schemas")
+    schema_paths = {
+        "intent": ROOT / "schemas/intent-card.schema.json",
+        "evidence": ROOT / "schemas/evidence-pack.schema.json",
+        "conclusion": ROOT / "schemas/conclusion-card.schema.json",
+        "method": ROOT / "schemas/method-card.schema.json",
+    }
+    schemas = {}
+    for name, path in schema_paths.items():
+        try:
+            schemas[name] = load_json(path)
+            ok(f"{name}: {path.relative_to(ROOT)}")
+        except (OSError, json.JSONDecodeError) as exc:
+            fail(f"{name}: cannot load {path}: {exc}")
+
+    if len(schemas) != len(schema_paths):
+        print_summary()
+        return 1
+
+    # ---- capability registry --------------------------------------------
+    print("\n[2/6] capability registry")
+    try:
+        registry = load_json(ROOT / "capabilities/registry.json")
+    except (OSError, json.JSONDecodeError) as exc:
+        fail(f"cannot load registry: {exc}")
+        print_summary()
+        return 1
+
+    capabilities: dict[str, dict] = {}
+    required_cap_fields = {
+        "capability_id",
+        "kind",
+        "side_effects",
+        "status",
+        "data_classes",
+        "requires_approval",
+    }
+    for entry in registry.get("capabilities", []):
+        missing = required_cap_fields - set(entry)
+        if missing:
+            fail(f"capability {entry.get('capability_id')}: missing {sorted(missing)}")
+            continue
+        cid = entry["capability_id"]
+        if not CAPABILITY_PATTERN.fullmatch(cid):
+            fail(f"capability id has invalid format: {cid!r}")
+        if cid in capabilities:
+            fail(f"duplicate capability: {cid}")
+        capabilities[cid] = entry
+
+    ok(f"{len(capabilities)} unique capabilities registered")
+
+    # ---- examples --------------------------------------------------------
+    print("\n[3/6] examples")
+    examples = {
+        "intent": ROOT / "examples/intent-card.example.json",
+        "evidence": ROOT / "examples/evidence-pack.example.json",
+        "conclusion": ROOT / "examples/conclusion-card.example.json",
+    }
+    loaded_examples = {}
+    for name, path in examples.items():
+        try:
+            instance = load_json(path)
+            loaded_examples[name] = instance
+            check(instance, schemas[name], f"example {name}")
+        except (OSError, json.JSONDecodeError) as exc:
+            fail(f"example {name}: cannot load: {exc}")
+
+    # ---- seed method cards ----------------------------------------------
+    print("\n[4/6] seed method cards")
+    seed_dir = ROOT / "methods/seed"
+    seed_files = sorted(seed_dir.glob("*.jsonl"))
+    if not seed_files:
+        fail(f"no *.jsonl seed files under {seed_dir}")
+
+    cards: list[dict] = []
+    card_versions: dict[str, str] = {}
+    seen_ids: set[str] = set()
+
+    for path in seed_files:
+        try:
+            records = load_jsonl(path)
+        except SchemaError as exc:
+            fail(str(exc))
+            continue
+
+        ok(f"{path.name}: {len(records)} card(s)")
+        for line_no, card in records:
+            label = f"{path.name}:{line_no}"
+            if not check(card, schemas["method"], f"method {label}"):
+                continue
+            cards.append(card)
+
+            method_id = card["method_id"]
+            if method_id in seen_ids:
+                fail(f"{label}: duplicate method_id {method_id}")
+            seen_ids.add(method_id)
+            card_versions[method_id] = card["version"]
+
+            required_caps = set(card["required_capabilities"])
+            missing_caps = sorted(required_caps - capabilities.keys())
+            if missing_caps:
+                fail(f"{label} ({method_id}): unknown capabilities {missing_caps}")
+
+            for step in card["steps"]:
+                cap = step["capability"]
+                if cap not in capabilities:
+                    fail(f"{label} ({method_id}): step {step['step_id']} unknown capability {cap}")
+                if cap not in required_caps:
+                    fail(
+                        f"{label} ({method_id}): step {step['step_id']} uses {cap} "
+                        "but it is not in required_capabilities"
+                    )
+
+            validation = card["validation"]
+            if card["status"] == "active":
+                if validation["bootstrap"]:
+                    fail(f"{label} ({method_id}): bootstrap card cannot be active")
+                if validation["sandbox_runs"] < 1:
+                    fail(f"{label} ({method_id}): active card requires >= 1 sandbox run")
+
+            if card["permissions"]["writes_external"]:
+                fail(f"{label} ({method_id}): seed cards must not write externally")
+
+            provenance = card["provenance"]
+            if not provenance["author"]:
+                fail(f"{label} ({method_id}): missing author")
+
+    if len(cards) < 30:
+        fail(f"expected at least 30 seed cards, found {len(cards)}")
+    else:
+        ok(f"{len(cards)} seed cards loaded and schema-checked")
+
+    # ---- cross-file consistency -----------------------------------------
+    print("\n[5/6] cross-file consistency")
+    intent = loaded_examples.get("intent")
+    evidence = loaded_examples.get("evidence")
+    conclusion = loaded_examples.get("conclusion")
+
+    if intent:
+        for ref in intent.get("candidate_methods", []):
+            method_id = ref["method_id"]
+            if method_id not in card_versions:
+                fail(f"intent candidate method not found: {method_id}")
+            elif ref.get("version") and ref["version"] != card_versions[method_id]:
+                fail(
+                    f"intent candidate {method_id} version {ref['version']} "
+                    f"!= seed version {card_versions[method_id]}"
+                )
+        ok("intent candidate methods resolve to seed cards")
+
+    if evidence:
+        evidence_ids = [item["evidence_id"] for item in evidence["items"]]
+        if len(evidence_ids) != len(set(evidence_ids)):
+            fail("evidence pack contains duplicate evidence_id values")
+        for item in evidence["items"]:
+            for other in item.get("conflicts_with", []):
+                if other not in evidence_ids:
+                    fail(f"evidence {item['evidence_id']} conflicts with unknown {other}")
+        for call in evidence["tool_calls"]:
+            if call["capability"] not in capabilities:
+                fail(f"tool call uses unregistered capability: {call['capability']}")
+        if intent and evidence["intent_id"] != intent["intent_id"]:
+            fail("evidence intent_id does not match intent example")
+        ok("evidence references and tool capabilities resolve")
+
+    if conclusion:
+        if intent and conclusion["intent_id"] != intent["intent_id"]:
+            fail("conclusion intent_id does not match intent example")
+
+        if evidence:
+            evidence_ids = {item["evidence_id"] for item in evidence["items"]}
+            if conclusion["audit"]["evidence_pack_id"] != evidence["evidence_pack_id"]:
+                fail("conclusion audit.evidence_pack_id does not match evidence example")
+
+            claim_ids = [claim["claim_id"] for claim in conclusion["claims"]]
+            if len(claim_ids) != len(set(claim_ids)):
+                fail("conclusion contains duplicate claim_id values")
+
+            for claim in conclusion["claims"]:
+                for ref in claim["evidence_refs"]:
+                    if ref not in evidence_ids:
+                        fail(f"claim {claim['claim_id']} references unknown evidence {ref}")
+
+            for conflict in conclusion.get("conflicts", []):
+                for position in conflict["positions"]:
+                    if position["claim_id"] not in claim_ids:
+                        fail(
+                            f"conflict {conflict['topic']} references unknown claim "
+                            f"{position['claim_id']}"
+                        )
+                    for ref in position["evidence_refs"]:
+                        if ref not in evidence_ids:
+                            fail(
+                                f"conflict {conflict['topic']} references unknown evidence {ref}"
+                            )
+
+        for ref in conclusion["audit"]["method_cards"]:
+            method_id = ref["method_id"]
+            if method_id not in card_versions:
+                fail(f"conclusion audit references unknown method: {method_id}")
+            elif ref["version"] != card_versions[method_id]:
+                fail(
+                    f"conclusion audit {method_id} version {ref['version']} "
+                    f"!= seed version {card_versions[method_id]}"
+                )
+
+        if conclusion["status"] in {"partial", "blocked", "needs_clarification"}:
+            if not conclusion.get("gaps"):
+                fail(f"conclusion status {conclusion['status']} requires non-empty gaps")
+
+        if not conclusion["audit"]["models"]:
+            fail("conclusion audit requires at least one model reference")
+
+        ok("conclusion claims, conflicts and audit resolve")
+
+    # ---- summary ---------------------------------------------------------
+    print("\n[6/6] summary")
+    print(f"  checks: {CHECKS}")
+    print(f"  errors: {len(ERRORS)}")
+
+    if args.split and not ERRORS:
+        out_dir = seed_dir / "cards"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for card in cards:
+            target = out_dir / f"{card['method_id']}.json"
+            target.write_text(
+                json.dumps(card, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        ok(f"split {len(cards)} cards -> {out_dir.relative_to(ROOT)}")
+
+    print_summary()
+    return 0 if not ERRORS else 1
+
+
+def print_summary() -> None:
+    if ERRORS:
+        print("\nFAILED:")
+        for err in ERRORS:
+            print(f"  - {err}")
+    else:
+        print("\nAll contracts valid.")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
