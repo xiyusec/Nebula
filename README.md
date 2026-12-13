@@ -160,10 +160,16 @@ python3 scripts/validate.py                # 契约、示例、30 张卡、交�
 
 ## 下一步
 
-1. 用 20 条真实核验任务评测意图准确率、路由命中率、引用覆盖率、成本与延迟。
-2. 把方法卡步骤变成可执行模板（`input` 参数绑定），做通用 `MethodRunner`。
-3. 加 `rerun`/`replay` 命令，从 trace 复现一次运行。
-4. 方法卡检索从规则打分升级到 FTS5 + 向量召回。
-5. 接入 `m_draft` / `m_citation`，把结论卡变成带引用初稿。
+v0.2 设计已定为**可回放与可评测**：先补运行清单、Provider 缓存、模型输出记录、`replay` / `eval` 命令与 20 条真实任务基线，再决定通用 `MethodRunner` 的形态。
+
+详见 [`docs/v0.2-design.md`](docs/v0.2-design.md)。概要：
+
+1. `run.json`：记录代码、模型、提示词、方法卡、Schema、Provider、预算与产物哈希。
+2. `model_outputs/` + `cache/`：保留模型原始输出与搜索/抓取响应，支持离线重放。
+3. `replay --mode offline|verify|full` 与结构化 diff。
+4. `eval run` / `eval report`：任务夹具、指标与失败分类。
+5. 20 条真实核验任务基线；达标后再进入 v0.3。
+
+其他候选方向（通用 `MethodRunner`、FTS5 + 向量检索、`m_draft` / `m_citation` 写作链）留到 v0.3+。
 
 配置项与设计口径见 [`docs/agent-definition-card.md`](docs/agent-definition-card.md)。
