@@ -155,6 +155,7 @@ def _emit_replay(
     extra_intent: dict | None = None,
     extra_evidence: dict | None = None,
     cache_stats: dict | None = None,
+    recorder: ModelRecorder | None = None,
 ) -> dict:
     replay_dir = replay_dir_for(bundle, out)
     store = RunStore.open(replay_dir, reset=True)
@@ -165,6 +166,8 @@ def _emit_replay(
     if evidence_pack is not None:
         store.write_json("evidence.json", evidence_pack)
     store.write_json("conclusion.json", conclusion)
+    if recorder is not None and recorder.records:
+        recorder.flush(replay_dir / "model_outputs")
 
     items = list((evidence_pack or {}).get("items", []))
     report = render_report(
@@ -181,9 +184,17 @@ def _emit_replay(
     manifest["mode"] = "replay"
     manifest["completed_at"] = utc_now()
     replay_entry = dict(manifest.get("replay") or {})
+    if degraded:
+        offline_capable = False
+    elif recorder is not None:
+        offline_capable = any(
+            record.get("call") == "verify" for record in recorder.records
+        )
+    else:
+        offline_capable = bool(replay_entry.get("offline_capable"))
     replay_entry.update(
         {
-            "offline_capable": True,
+            "offline_capable": offline_capable,
             "semantic_version": "0.2.0",
             "replay_of": bundle.old_run_id,
             "replay_mode": mode,
@@ -258,18 +269,50 @@ def _model_name(bundle: RunBundle) -> str:
     return bundle.manifest.get("models", [{}])[0].get("name", "unknown")
 
 
-def _verify_with_llm(bundle: RunBundle, llm) -> dict:
+def _model_request_options(bundle: RunBundle) -> dict:
+    entry = next(
+        (
+            item
+            for item in bundle.manifest.get("models", [])
+            if item.get("role") == "verifier"
+        ),
+        (bundle.manifest.get("models") or [{}])[0],
+    )
+    environment = bundle.manifest.get("environment", {})
+    return {
+        "temperature": float(entry.get("temperature", 0.0)),
+        "seed": int(entry.get("seed", environment.get("seed", 42))),
+        "num_ctx": int(entry.get("num_ctx", 16384)),
+    }
+
+
+def _verify_with_llm(
+    bundle: RunBundle, llm, recorder: ModelRecorder | None = None
+) -> dict:
     claim = bundle.intent["normalized_goal"]
+    user = verify_user(claim, bundle.evidence_items(), as_of=utc_now())
+    started = time.monotonic()
     try:
         draft = llm.json_call(
             call_name="verify",
             system=VERIFY_SYSTEM,
-            user=verify_user(claim, bundle.evidence_items(), as_of=utc_now()),
+            user=user,
             schema=VERIFY_SCHEMA,
             validate=lambda obj: Validator(VERIFY_SCHEMA).validate(obj),
         )
     except Exception as exc:  # LLMError and provider-specific failures
         raise ReplayError(f"回放核验模型失败：{exc}") from exc
+    if recorder is not None:
+        recorder.add(
+            call="verify",
+            system=VERIFY_SYSTEM,
+            user=user,
+            schema=VERIFY_SCHEMA,
+            parsed=draft,
+            raw=getattr(llm, "last_raw", None),
+            latency_ms=int((time.monotonic() - started) * 1000),
+            token_counts=getattr(llm, "last_meta", None),
+        )
     return draft
 
 
@@ -293,7 +336,20 @@ def replay_verify(bundle: RunBundle, llm, *, out: Path | None = None) -> dict:
         )
         return _emit_replay(bundle, "verify", conclusion, out=out)
 
-    draft = _verify_with_llm(bundle, llm)
+    verifier = next(
+        (
+            item
+            for item in bundle.manifest.get("models", [])
+            if item.get("role") == "verifier"
+        ),
+        (bundle.manifest.get("models") or [{}])[0],
+    )
+    recorder = ModelRecorder(
+        model=_model_name(bundle),
+        model_digest=verifier.get("digest"),
+        request_options=_model_request_options(bundle),
+    )
+    draft = _verify_with_llm(bundle, llm, recorder)
     conclusion = assemble_conclusion(
         bundle.intent,
         draft,
@@ -305,7 +361,9 @@ def replay_verify(bundle: RunBundle, llm, *, out: Path | None = None) -> dict:
         run_id=replay_run_id(bundle.old_run_id, "verify"),
         replay={"replay_of": bundle.old_run_id, "replay_mode": "verify"},
     )
-    return _emit_replay(bundle, "verify", conclusion, out=out)
+    return _emit_replay(
+        bundle, "verify", conclusion, out=out, recorder=recorder
+    )
 
 
 def replay_full(
@@ -343,6 +401,7 @@ def replay_full(
     pipeline = VerifyPipeline(llm, provider, config=config, methods=load_methods())
     recorder = ModelRecorder(
         model=config.model,
+        model_digest=model_entry.get("digest"),
         request_options={
             "temperature": config.temperature,
             "seed": config.seed,
@@ -426,6 +485,11 @@ def _match_claims(base: list[dict], target: list[dict]) -> tuple[list, list, lis
             unmatched_target.remove(best)
             pairs.append((item, best))
     return pairs, still_base, unmatched_target
+
+
+def match_claims(base: list[dict], target: list[dict]) -> tuple[list, list, list]:
+    """Public wrapper for matching claims by id, then text similarity."""
+    return _match_claims(base, target)
 
 
 def diff_runs(

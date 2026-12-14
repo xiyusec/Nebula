@@ -9,6 +9,7 @@ from intentcompiler.cache import CachedProvider, ProviderCache
 from intentcompiler.canonical import canonical_hash, file_hash, text_hash
 from intentcompiler.config import ROOT, Config
 from intentcompiler.eval import (
+    classify_failures,
     compute_metrics,
     load_tasks,
     render_report,
@@ -313,7 +314,112 @@ class EvalMetricsTest(unittest.TestCase):
         self.assertEqual(metrics["offline_replay_pass_rate"], 0.0)
 
 
+class EvalFailureClassTest(unittest.TestCase):
+    def _record(self, **overrides):
+        record = {
+            "status": "partial",
+            "intent_type": "verify",
+            "expected_intent_type": "verify",
+            "routing_hit": True,
+            "conclusion_status": "partial",
+            "citation_coverage": 1.0,
+            "low_trust_downgrade": False,
+            "replay_material": False,
+            "verify_status_match_rate": None,
+            "verify_confidence_delta": None,
+        }
+        record.update(overrides)
+        return record
+
+    def test_error_short_circuits(self):
+        self.assertEqual(
+            classify_failures(self._record(status="error")), ["error"]
+        )
+
+    def test_composite_failures(self):
+        kinds = classify_failures(
+            self._record(
+                intent_type="monitor",
+                routing_hit=False,
+                conclusion_status="blocked",
+                citation_coverage=0.5,
+                low_trust_downgrade=True,
+                replay_material=True,
+                verify_status_match_rate=0.5,
+                verify_confidence_delta=0.2,
+            )
+        )
+        self.assertEqual(
+            kinds,
+            [
+                "intent_type_mismatch",
+                "routing_miss",
+                "blocked",
+                "citation_gap",
+                "low_trust_downgrade",
+                "offline_replay_diff",
+                "verify_status_changed",
+                "verify_confidence_drift",
+            ],
+        )
+
+    def test_blocked_reasons_are_split(self):
+        kinds = classify_failures(
+            self._record(
+                conclusion_status="blocked",
+                gaps=["未检索到结果", "来源不可用：https://example.com"],
+            )
+        )
+        self.assertIn("blocked", kinds)
+        self.assertIn("retrieval_empty", kinds)
+        self.assertIn("fetch_failed", kinds)
+
+    def test_clean_partial_has_no_extra_failures(self):
+        self.assertEqual(classify_failures(self._record()), ["partial"])
+
+
 class EvalRunTest(unittest.TestCase):
+    def _task(self):
+        return {
+            "task_id": "task_001",
+            "split": "dev",
+            "raw_intent": "核实睡眠不足是否会显著增加阿尔茨海默病风险",
+            "expected_intent_type": "verify",
+            "expected_methods_top3": ["m_claim_verify"],
+            "labeler": "tester",
+            "labeled_at": "2026-12-14",
+        }
+
+    def test_verify_replay_metrics_and_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tasks_file = tmp_path / "tasks.jsonl"
+            tasks_file.write_text(
+                json.dumps(self._task(), ensure_ascii=False) + "\n", "utf-8"
+            )
+            config = Config(model="fake-model", runs_dir=tmp_path / "runs")
+            summary = run_tasks(
+                load_tasks(tasks_file),
+                llm=FakeLLM(),
+                provider=MockProvider(ROOT / "fixtures/mock"),
+                config=config,
+                options=RunOptions(max_cloud_calls=6, max_sources=4),
+                runs_dir=tmp_path / "eval",
+                replay_mode="verify",
+            )
+            metrics = summary["metrics"]
+            self.assertEqual(metrics["verify_replay_runs"], 1)
+            self.assertEqual(metrics["verify_status_match_rate"], 1.0)
+            self.assertEqual(metrics["verify_confidence_delta_mean"], 0.0)
+            run_dir = Path(summary["records"][0]["run_dir"])
+            outputs = sorted((run_dir / "replay_verify/model_outputs").glob("*.json"))
+            self.assertEqual([path.name for path in outputs], ["01_verify.json"])
+            manifest = read_manifest(run_dir / "replay_verify")
+            self.assertTrue(manifest["replay"]["offline_capable"])
+            report = render_report(tmp_path / "eval")
+            self.assertIn("verify 状态一致率", report)
+            self.assertIn("失败分类", report)
+
     def test_batch_run_and_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

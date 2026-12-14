@@ -82,6 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
     ev_run.add_argument("--max-sources", type=int, default=4)
     ev_run.add_argument("--cache", choices=["record", "replay", "live", "auto"], default="record")
     ev_run.add_argument("--seed", type=int, default=None)
+    ev_run.add_argument(
+        "--replay-mode",
+        choices=["offline", "verify"],
+        default="offline",
+        help="每条任务是否额外跑 verify 回放（默认 offline，不额外调模型）",
+    )
     ev_run.add_argument("--yes", action="store_true")
 
     ev_report = ev_sub.add_parser("report", help="从评测运行目录生成指标与报告")
@@ -401,6 +407,7 @@ def cmd_eval(args) -> int:
             config=config,
             options=options,
             runs_dir=runs_dir,
+            replay_mode=args.replay_mode,
         )
     except (EvalError, PipelineError, PolicyError, ProviderError, LLMError) as exc:
         print(f"错误: {exc}", file=sys.stderr)

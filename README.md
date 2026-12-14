@@ -143,7 +143,7 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 34 项，离线，不需要 Ollama/Tavily
+python3 -m unittest discover -s tests -v   # 39 项，离线，不需要 Ollama/Tavily
 python3 scripts/validate.py                # 54 项：契约、示例、评测任务、30 张卡、交叉引用
 ```
 
@@ -200,13 +200,16 @@ python3 -m intentcompiler replay runs/<a> --diff runs/<b>
 # 评测：任务 JSONL、批量运行、指标与 Markdown 报告
 python3 -m intentcompiler eval run eval/tasks/dev.jsonl --provider mock
 python3 -m intentcompiler eval report evals/<eval_id>
+
+# 额外跑 verify 回放，计算状态一致率与置信度差（每条任务多一次模型调用）
+python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 ```
 
 > `replay offline` 完全不需要模型和网络；`replay verify/full` 与 `eval` 仍需要 Ollama。`--provider mock` 只替代搜索/抓取。
 
 `run` 新增 `--cache record|replay|live|auto`、`--seed` 与调试用 `--no-manifest`。旧 v0.1 运行目录没有 `run.json`，`replay` 会明确报错。
 
-评测指标包括意图类型准确率、路由 top-3 命中率、引用覆盖率、决策充分率、blocked/partial 率、成本与延迟分位、低可信降权率、离线回放通过率。`eval/tasks/dev.jsonl` 已放 20 条脱敏 dev 任务；真实模型基线仍需在具备 Ollama 与 Tavily 的环境中跑出。
+评测指标包括意图类型准确率、路由 top-3 命中率、引用覆盖率、决策充分率、blocked/partial 率、成本与延迟分位、低可信降权率、离线回放通过率；`--replay-mode verify` 另外给出 verify 状态一致率与置信度差均值，报告按失败类型分组。`eval/tasks/dev.jsonl` 已放 20 条脱敏 dev 任务；真实模型基线仍需在具备 Ollama 与 Tavily 的环境中跑出。
 
 其他候选方向（通用 `MethodRunner`、FTS5 + 向量检索、`m_draft` / `m_citation` 写作链）留到 v0.3+。
 

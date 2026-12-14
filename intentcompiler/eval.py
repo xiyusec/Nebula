@@ -10,7 +10,14 @@ from pathlib import Path
 from .config import ROOT, Config
 from .manifest import read_manifest
 from .pipeline.verify import RunOptions, VerifyPipeline
-from .replay import ReplayError, diff_runs, load_run, replay_offline
+from .replay import (
+    ReplayError,
+    diff_runs,
+    load_run,
+    match_claims,
+    replay_offline,
+    replay_verify,
+)
 from .routing import load_methods
 from .schema import SchemaError, Validator
 
@@ -102,6 +109,45 @@ def _routing_top3(manifest: dict | None) -> list[str]:
     return [item["method_id"] for item in candidates[:3]]
 
 
+def classify_failures(record: dict) -> list[str]:
+    """Map one eval record to reviewer-facing failure buckets."""
+    if record.get("status") == "error":
+        return ["error"]
+    kinds = []
+    if (
+        record.get("intent_type")
+        and record["intent_type"] != record.get("expected_intent_type")
+    ):
+        kinds.append("intent_type_mismatch")
+    if not record.get("routing_hit"):
+        kinds.append("routing_miss")
+    status = record.get("conclusion_status")
+    if status == "blocked":
+        kinds.append("blocked")
+        gaps_text = " ".join(record.get("gaps", []))
+        if "未检索到结果" in gaps_text:
+            kinds.append("retrieval_empty")
+        if "来源不可用" in gaps_text:
+            kinds.append("fetch_failed")
+    elif status == "partial":
+        kinds.append("partial")
+    if float(record.get("citation_coverage") or 0.0) < 1.0:
+        kinds.append("citation_gap")
+    if record.get("low_trust_downgrade"):
+        kinds.append("low_trust_downgrade")
+    if record.get("replay_material"):
+        kinds.append("offline_replay_diff")
+    if record.get("verify_status_match_rate") is not None and (
+        float(record["verify_status_match_rate"]) < 1.0
+    ):
+        kinds.append("verify_status_changed")
+    if record.get("verify_confidence_delta") is not None and (
+        float(record["verify_confidence_delta"]) > 0.05
+    ):
+        kinds.append("verify_confidence_drift")
+    return kinds
+
+
 def _run_one(
     task: dict,
     *,
@@ -109,6 +155,7 @@ def _run_one(
     provider,
     config: Config,
     options: RunOptions,
+    replay_mode: str = "offline",
 ) -> dict:
     record = {
         "task_id": task["task_id"],
@@ -130,6 +177,11 @@ def _run_one(
         "low_trust_downgrade": False,
         "replay_material": None,
         "replay_degraded": None,
+        "verify_status_match_rate": None,
+        "verify_confidence_delta": None,
+        "verify_matched_claims": 0,
+        "gaps": [],
+        "failure_kinds": [],
     }
     pipeline = VerifyPipeline(llm, provider, config=config, methods=load_methods())
     try:
@@ -146,6 +198,7 @@ def _run_one(
         record["conclusion_status"] = result.conclusion["status"]
         record["citation_coverage"] = _citation_coverage(result.conclusion)
         record["low_trust_downgrade"] = _low_trust_downgraded(result.conclusion)
+        record["gaps"] = list(result.conclusion.get("gaps", []))
         score = {"ok": 3, "partial": 2, "blocked": 0}.get(result.conclusion["status"], 0)
         record["decision_score"] = score
 
@@ -160,6 +213,7 @@ def _run_one(
     except (FileNotFoundError, json.JSONDecodeError):
         pass
 
+    base = None
     if result.status in {"ok", "partial", "blocked"}:
         try:
             base = load_run(result.run_dir)
@@ -171,6 +225,45 @@ def _run_one(
         except (ReplayError, OSError, json.JSONDecodeError) as exc:
             record["replay_material"] = True
             record["error"] = record["error"] or f"replay: {exc}"
+
+    if replay_mode == "verify" and result.conclusion is not None:
+        try:
+            if base is None:
+                base = load_run(result.run_dir)
+            verify = replay_verify(
+                base, llm, out=result.run_dir / "replay_verify"
+            )
+            target = load_run(Path(verify["run_dir"]))
+            pairs, _, _ = match_claims(
+                base.conclusion.get("claims", []),
+                (target.conclusion or {}).get("claims", []),
+            )
+            if pairs:
+                matches = sum(
+                    1
+                    for left, right in pairs
+                    if left.get("status") == right.get("status")
+                )
+                deltas = [
+                    abs(
+                        float(left.get("confidence", 0.0))
+                        - float(right.get("confidence", 0.0))
+                    )
+                    for left, right in pairs
+                ]
+                record["verify_status_match_rate"] = round(
+                    matches / len(pairs), 3
+                )
+                record["verify_confidence_delta"] = round(
+                    sum(deltas) / len(deltas), 3
+                )
+                record["verify_matched_claims"] = len(pairs)
+            else:
+                record["verify_status_match_rate"] = 0.0
+        except (ReplayError, OSError, json.JSONDecodeError) as exc:
+            record["error"] = record["error"] or f"verify replay: {exc}"
+
+    record["failure_kinds"] = classify_failures(record)
     return record
 
 
@@ -194,6 +287,10 @@ def compute_metrics(records: list[dict]) -> dict:
             "low_trust_downgrade_rate": 0.0,
             "offline_replay_pass_rate": 0.0,
             "offline_replay_runs": 0,
+            "verify_replay_runs": 0,
+            "verify_status_match_rate": 0.0,
+            "verify_confidence_delta_mean": 0.0,
+            "failure_counts": {},
         }
     completed = [r for r in records if r["status"] != "error"]
     errors = total - len(completed)
@@ -203,6 +300,18 @@ def compute_metrics(records: list[dict]) -> dict:
     replay_runs = [r for r in completed if r["replay_material"] is not None]
     replay_pass = [r for r in replay_runs if not r["replay_material"]]
     latencies = [r["elapsed_s"] for r in completed]
+    verify_runs = [
+        r for r in completed if r.get("verify_status_match_rate") is not None
+    ]
+    verify_deltas = [
+        float(r["verify_confidence_delta"])
+        for r in verify_runs
+        if r.get("verify_confidence_delta") is not None
+    ]
+    failure_counts: dict[str, int] = {}
+    for r in records:
+        for kind in r.get("failure_kinds", []):
+            failure_counts[kind] = failure_counts.get(kind, 0) + 1
 
     return {
         "tasks": total,
@@ -243,6 +352,18 @@ def compute_metrics(records: list[dict]) -> dict:
             len(replay_pass) / max(1, len(replay_runs)), 3
         ),
         "offline_replay_runs": len(replay_runs),
+        "verify_replay_runs": len(verify_runs),
+        "verify_status_match_rate": round(
+            sum(float(r["verify_status_match_rate"]) for r in verify_runs)
+            / max(1, len(verify_runs)),
+            3,
+        ),
+        "verify_confidence_delta_mean": round(
+            sum(verify_deltas) / len(verify_deltas), 3
+        )
+        if verify_deltas
+        else 0.0,
+        "failure_counts": dict(sorted(failure_counts.items())),
     }
 
 
@@ -254,6 +375,7 @@ def run_tasks(
     config: Config,
     options: RunOptions,
     runs_dir: Path | None = None,
+    replay_mode: str = "offline",
 ) -> dict:
     root = _eval_root(runs_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -273,7 +395,14 @@ def run_tasks(
     )
 
     records = [
-        _run_one(task, llm=llm, provider=provider, config=config, options=options)
+        _run_one(
+            task,
+            llm=llm,
+            provider=provider,
+            config=config,
+            options=options,
+            replay_mode=replay_mode,
+        )
         for task in tasks
     ]
     metrics = compute_metrics(records)
@@ -337,10 +466,17 @@ def render_report(runs_dir: Path) -> str:
         f"| 延迟 P50 / P95 | {metrics['p50_latency_s']}s / {metrics['p95_latency_s']}s | 基线 |",
         f"| 低可信降权率 | {pct(metrics['low_trust_downgrade_rate'])} | 基线 |",
         f"| 离线回放通过率 | {pct(metrics['offline_replay_pass_rate'])} | ≥ 95% |",
-        "",
-        "## 分项",
-        "",
     ]
+    if metrics.get("verify_replay_runs"):
+        lines.extend(
+            [
+                f"| verify 状态一致率 | {pct(metrics['verify_status_match_rate'])} | ≥ 90% |",
+                f"| verify 置信度差均值 | {metrics['verify_confidence_delta_mean']:.3f} | ≤ 0.05 |",
+            ]
+        )
+    else:
+        lines.append("| verify 回放 | 未运行（`--replay-mode verify`） | - |")
+    lines.extend(["", "## 分项", ""])
 
     confusion: dict[str, dict[str, int]] = {}
     for r in records:
@@ -353,6 +489,23 @@ def render_report(runs_dir: Path) -> str:
     for expected, row in sorted(confusion.items()):
         detail = "，".join(f"{actual}:{count}" for actual, count in sorted(row.items()))
         lines.append(f"- {expected}: {detail}")
+
+    lines.extend(["", "### 失败分类", ""])
+    by_kind: dict[str, list[str]] = {}
+    for r in records:
+        kinds = r.get("failure_kinds")
+        if kinds is None:
+            kinds = classify_failures(r)
+        for kind in kinds:
+            by_kind.setdefault(kind, []).append(r["task_id"])
+    if not by_kind:
+        lines.append("- 无")
+    else:
+        for kind, task_ids in sorted(by_kind.items()):
+            shown = "、".join(task_ids[:8])
+            if len(task_ids) > 8:
+                shown += f" 等 {len(task_ids)} 条"
+            lines.append(f"- `{kind}`：{shown}")
 
     lines.extend(["", "### 路由命中", ""])
     missed = [r for r in records if r["status"] != "error" and not r["routing_hit"]]
@@ -392,11 +545,19 @@ def render_report(runs_dir: Path) -> str:
         lines.append("- 离线回放稳定性达到 ≥95% 目标。")
     else:
         lines.append("- 离线回放稳定性未达 ≥95% 目标。")
+    if metrics.get("verify_replay_runs"):
+        if (
+            metrics["verify_status_match_rate"] >= 0.9
+            and metrics["verify_confidence_delta_mean"] <= 0.05
+        ):
+            lines.append("- verify 回放达到状态一致率与置信度差目标。")
+        else:
+            lines.append("- verify 回放未达目标，需检查模型稳定性或提示词。")
     if metrics["errors"]:
         lines.append(f"- 有 {metrics['errors']} 条任务报错，需逐条排查。")
     lines.extend(
         [
-            "- v0.3 建议：先补齐失败分类与低可信来源处理，再考虑扩大垂直链路。",
+            "- v0.3 建议：先补人工语义抽检与低可信来源处理，再考虑扩大垂直链路。",
             "",
         ]
     )
