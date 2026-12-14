@@ -73,7 +73,7 @@ python3 -m intentcompiler run "睡眠不足会显著增加阿尔茨海默病风�
 每次运行生成一个目录：
 
 ```text
-runs/20261211T093000123456Z_int_20261211_ab12cd/
+runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ├── intent.json        # 小模型编译出的意图卡
 ├── evidence.json      # 证据包 + 工具调用账本 + 覆盖缺口
 ├── conclusion.json    # 结论卡（已过 Schema 与引用检查）
@@ -87,7 +87,7 @@ runs/20261211T093000123456Z_int_20261211_ab12cd/
 ```text
 .
 ├── intentcompiler/
-│   ├── cli.py                 # CLI：doctor / methods / run
+│   ├── cli.py                 # CLI：doctor / methods / run / replay / eval
 │   ├── config.py              # 环境变量与默认配置
 │   ├── llm.py                 # Ollama + JSON Schema 约束解码
 │   ├── providers.py           # Tavily / 离线 mock
@@ -97,13 +97,20 @@ runs/20261211T093000123456Z_int_20261211_ab12cd/
 │   ├── prompts.py             # 提示词与解码 Schema
 │   ├── schema.py              # 零依赖 JSON Schema 子集校验器
 │   ├── storage.py             # run 目录与 trace
+│   ├── canonical.py           # 规范化 JSON 与文件哈希
+│   ├── manifest.py            # run.json 与模型输出记录
+│   ├── cache.py               # Provider 响应缓存 + CachedProvider
+│   ├── replay.py              # offline/verify/full 回放与 diff
+│   ├── eval.py                # 任务加载、批量运行、指标、报告
+│   ├── conclusion.py          # 共享结论组装与报告渲染
 │   └── pipeline/verify.py     # 核验垂直链路
-├── schemas/                   # 4 张契约卡
+├── schemas/                   # 4 张契约卡 + 3 张 v0.2 运行 Schema
 ├── methods/seed/              # 30 张种子方法卡（JSONL）
 ├── capabilities/registry.json # 30 个能力
 ├── fixtures/mock/             # 离线搜索/抓取样例
-├── examples/                  # 意图→证据→结论示例
-├── tests/                     # 路由、预算、脱敏、端到端
+├── examples/                  # 意图→证据→结论、清单、评测任务、diff 示例
+├── eval/tasks/                # 20 条 dev 评测任务（脱敏）
+├── tests/                     # 路由、预算、脱敏、端到端、回放、评测
 ├── scripts/validate.py        # 契约与治理校验
 ├── docs/agent-definition-card.md
 └── runs/                      # 运行产物（gitignore）
@@ -137,7 +144,7 @@ runs/20261211T093000123456Z_int_20261211_ab12cd/
 
 ```bash
 python3 -m unittest discover -s tests -v   # 33 项，离线，不需要 Ollama/Tavily
-python3 scripts/validate.py                # 57 项：契约、示例、评测任务、30 张卡、交叉引用
+python3 scripts/validate.py                # 54 项：契约、示例、评测任务、30 张卡、交叉引用
 ```
 
 端到端测试用 `FakeLLM` 注入确定性的意图与核验结果，用 `fixtures/mock` 模拟搜索/抓取，验证：
@@ -197,7 +204,7 @@ python3 -m intentcompiler eval report evals/<eval_id>
 
 `run` 新增 `--cache record|replay|live|auto`、`--seed` 与调试用 `--no-manifest`。旧 v0.1 运行目录没有 `run.json`，`replay` 会明确报错。
 
-评测指标包括意图类型准确率、路由 top-3 命中率、引用覆盖率、决策充分率、blocked/partial 率、成本与延迟分位、低可信降权率、离线回放通过率。20 条真实任务基线仍需在具备 Ollama 与 Tavily 的环境中补齐。
+评测指标包括意图类型准确率、路由 top-3 命中率、引用覆盖率、决策充分率、blocked/partial 率、成本与延迟分位、低可信降权率、离线回放通过率。`eval/tasks/dev.jsonl` 已放 20 条脱敏 dev 任务；真实模型基线仍需在具备 Ollama 与 Tavily 的环境中跑出。
 
 其他候选方向（通用 `MethodRunner`、FTS5 + 向量检索、`m_draft` / `m_citation` 写作链）留到 v0.3+。
 

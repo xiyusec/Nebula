@@ -42,20 +42,22 @@ CAPABILITY_PATTERN = re.compile(r"^[a-z][a-z0-9]*([.][a-z][a-z0-9_]*)+$")
 METHOD_PATTERN = re.compile(r"^m_[a-z0-9_]+$")
 
 
-def ok(message: str) -> None:
+def ok(message: str, *, count: bool = True) -> None:
     global CHECKS
-    CHECKS += 1
+    if count:
+        CHECKS += 1
     print(f"  [ok]   {message}")
 
 
-def fail(message: str) -> None:
+def fail(message: str, *, count: bool = True) -> None:
     global CHECKS
-    CHECKS += 1
+    if count:
+        CHECKS += 1
     ERRORS.append(message)
     print(f"  [FAIL] {message}")
 
 
-def check(instance, schema: dict, label: str) -> bool:
+def check(instance, schema: dict, label: str, *, count: bool = True) -> bool:
     try:
         if HAS_JSONSCHEMA:
             validator = jsonschema.Draft202012Validator(
@@ -67,14 +69,16 @@ def check(instance, schema: dict, label: str) -> bool:
             if errors:
                 for err in errors:
                     location = "$" + "".join(f"[{part!r}]" for part in err.path)
-                    fail(f"{label}: {location}: {err.message}")
+                    fail(
+                        f"{label}: {location}: {err.message}", count=count
+                    )
                 return False
         else:
             LiteValidator(schema).validate(instance)
-        ok(label)
+        ok(label, count=count)
         return True
     except SchemaError as exc:
-        fail(f"{label}: {exc}")
+        fail(f"{label}: {exc}", count=count)
         return False
 
 
@@ -173,9 +177,14 @@ def main() -> int:
         except SchemaError as exc:
             fail(f"eval tasks {path.name}: {exc}")
             continue
-        ok(f"eval tasks {path.name}: {len(records)} task(s)")
         for line_no, task in records:
-            check(task, schemas["eval-task"], f"eval task {path.name}:{line_no}")
+            check(
+                task,
+                schemas["eval-task"],
+                f"eval task {path.name}:{line_no}",
+                count=False,
+            )
+        ok(f"eval tasks {path.name}: {len(records)} task(s)")
 
     # ---- seed method cards ----------------------------------------------
     print("\n[4/6] seed method cards")
