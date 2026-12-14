@@ -38,6 +38,7 @@ class OllamaClient:
         temperature: float = 0.0,
         num_ctx: int = 16384,
         num_predict: int = 2048,
+        seed: int = 42,
         timeout: int = 180,
     ):
         self.host = host.rstrip("/")
@@ -46,7 +47,10 @@ class OllamaClient:
         self.temperature = temperature
         self.num_ctx = num_ctx
         self.num_predict = num_predict
+        self.seed = seed
         self.timeout = timeout
+        self.last_raw: str | None = None
+        self.last_meta: dict | None = None
 
     # -- public ------------------------------------------------------------
     def json_call(
@@ -57,11 +61,19 @@ class OllamaClient:
         schema: dict,
         validate: Callable[[dict], None] | None = None,
         retries: int = 2,
+        call_name: str | None = None,
     ) -> dict:
         last_error = ""
+        last_raw = ""
         prompt = user
         for attempt in range(retries + 1):
-            content = self._chat(system, prompt, schema)
+            content, data = self._chat(system, prompt, schema)
+            last_raw = content
+            self.last_raw = content
+            self.last_meta = {
+                "prompt": data.get("prompt_eval_count"),
+                "completion": data.get("eval_count"),
+            }
             obj = _extract_json(content)
             if obj is None:
                 last_error = "输出不是合法 JSON"
@@ -84,16 +96,35 @@ class OllamaClient:
         raise LLMError(f"模型连续 {retries + 1} 次未产出合法结果：{last_error}")
 
     def list_models(self) -> list[str]:
+        return [item.get("name", "") for item in self._tags().get("models", [])]
+
+    def model_digest(self) -> str | None:
+        for item in self._tags().get("models", []):
+            if item.get("name") == self.model:
+                digest = item.get("digest")
+                if not digest:
+                    return None
+                return digest if digest.startswith("sha256:") else f"sha256:{digest}"
+        return None
+
+    def version(self) -> str | None:
+        try:
+            with urllib.request.urlopen(f"{self.host}/api/version", timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, json.JSONDecodeError):
+            return None
+        return data.get("version")
+
+    def _tags(self) -> dict:
         url = f"{self.host}/api/tags"
         try:
             with urllib.request.urlopen(url, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                return json.loads(resp.read().decode("utf-8"))
         except (urllib.error.URLError, json.JSONDecodeError) as exc:
             raise LLMError(f"无法连接 Ollama {self.host}: {exc}") from exc
-        return [item.get("name", "") for item in data.get("models", [])]
 
     # -- internals ---------------------------------------------------------
-    def _chat(self, system: str, user: str, schema: dict) -> str:
+    def _chat(self, system: str, user: str, schema: dict) -> tuple[str, dict]:
         payload = {
             "model": self.model,
             "messages": [
@@ -106,6 +137,7 @@ class OllamaClient:
                 "temperature": self.temperature,
                 "num_ctx": self.num_ctx,
                 "num_predict": self.num_predict,
+                "seed": self.seed,
             },
         }
         if self.think or "qwen3" in self.model.lower():
@@ -125,7 +157,7 @@ class OllamaClient:
         content = message.get("content") or ""
         if not content.strip():
             raise LLMError("Ollama 返回了空内容（可能是模型名不存在或显存不足）")
-        return content
+        return content, data
 
     def _post(self, payload: dict) -> dict:
         request = urllib.request.Request(

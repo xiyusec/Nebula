@@ -1,0 +1,25 @@
+{
+  "schema_version": "0.2.0",
+  "base_run": "run_20261214T010203040506Z_int_20261214_ab12cd",
+  "target_run": "run_20261214T010203040506Z_int_20261214_ab12cd_offline",
+  "mode": "offline",
+  "material": true,
+  "summary": {
+    "status_changed": false,
+    "claims_added": 0,
+    "claims_removed": 0,
+    "claims_changed": 1,
+    "refs_changed": 0,
+    "confidence_delta": 0.02,
+    "gaps_added": 1,
+    "gaps_removed": 0
+  },
+  "changes": [
+    {
+      "path": "claims[c2].status",
+      "before": "supported",
+      "after": "conflicting",
+      "material": true
+    }
+  ]
+}

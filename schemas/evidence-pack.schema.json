@@ -58,6 +58,7 @@
         "content_hash": { "type": "string", "minLength": 8 },
         "excerpt": { "type": "string", "minLength": 1, "maxLength": 4000 },
         "full_ref": { "type": "string" },
+        "retrieved_by": { "type": "string", "minLength": 1 },
         "license": { "type": "string" },
         "trust": { "enum": ["high", "medium", "low"] },
         "ttl_s": { "type": "integer", "minimum": 0 },

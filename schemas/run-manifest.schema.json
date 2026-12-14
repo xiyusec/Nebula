@@ -1,0 +1,247 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intentcompiler.local/schemas/run-manifest.schema.json",
+  "title": "Run Manifest v0.2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "intent_id",
+    "created_at",
+    "completed_at",
+    "status",
+    "mode",
+    "command",
+    "environment",
+    "models",
+    "provider",
+    "methods",
+    "prompts",
+    "schemas",
+    "budget",
+    "artifacts",
+    "cache",
+    "replay"
+  ],
+  "properties": {
+    "schema_version": { "const": "0.2.0" },
+    "run_id": { "type": "string", "pattern": "^run_[A-Za-z0-9_]+$" },
+    "intent_id": { "type": "string", "pattern": "^int_[a-z0-9_]+$" },
+    "created_at": { "type": "string", "format": "date-time" },
+    "completed_at": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "status": {
+      "enum": ["ok", "partial", "blocked", "needs_clarification", "error"]
+    },
+    "mode": { "enum": ["live", "mock", "replay"] },
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["argv", "cwd"],
+      "properties": {
+        "argv": { "type": "array", "items": { "type": "string" } },
+        "cwd": { "type": "string" }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["python", "platform", "code", "ollama", "seed"],
+      "properties": {
+        "python": { "type": "string" },
+        "platform": { "type": "string" },
+        "code": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["git_commit", "dirty"],
+          "properties": {
+            "git_commit": { "type": ["string", "null"] },
+            "dirty": { "type": ["boolean", "null"] }
+          }
+        },
+        "ollama": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["host", "version"],
+          "properties": {
+            "host": { "type": "string" },
+            "version": { "type": ["string", "null"] }
+          }
+        },
+        "seed": { "type": "integer" }
+      }
+    },
+    "models": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/model" }
+    },
+    "provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "endpoint"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "endpoint": { "type": ["string", "null"] }
+      }
+    },
+    "methods": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/method" }
+    },
+    "prompts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/prompt" }
+    },
+    "schemas": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["intent", "evidence", "conclusion", "method"],
+      "properties": {
+        "intent": { "type": "string" },
+        "evidence": { "type": "string" },
+        "conclusion": { "type": "string" },
+        "method": { "type": "string" }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_calls",
+        "max_cost_usd",
+        "used_calls",
+        "used_cost_usd",
+        "elapsed_s"
+      ],
+      "properties": {
+        "max_calls": { "type": "integer", "minimum": 0 },
+        "max_cost_usd": { "type": "number", "minimum": 0 },
+        "max_sources": { "type": "integer", "minimum": 0 },
+        "used_calls": { "type": "integer", "minimum": 0 },
+        "used_cost_usd": { "type": "number", "minimum": 0 },
+        "elapsed_s": { "type": "number", "minimum": 0 }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "intent": { "$ref": "#/$defs/artifact" },
+        "evidence": { "$ref": "#/$defs/artifact" },
+        "conclusion": { "$ref": "#/$defs/artifact" },
+        "report": { "$ref": "#/$defs/artifact" },
+        "trace": { "$ref": "#/$defs/artifact" }
+      }
+    },
+    "cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dir",
+        "search_entries",
+        "extract_entries",
+        "hits",
+        "misses"
+      ],
+      "properties": {
+        "dir": { "type": "string" },
+        "search_entries": { "type": "integer", "minimum": 0 },
+        "extract_entries": { "type": "integer", "minimum": 0 },
+        "hits": { "type": "integer", "minimum": 0 },
+        "misses": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "replay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["offline_capable", "semantic_version"],
+      "properties": {
+        "offline_capable": { "type": "boolean" },
+        "semantic_version": { "type": "string" },
+        "replay_of": { "type": "string" },
+        "replay_mode": { "enum": ["offline", "verify", "full"] },
+        "degraded": { "type": "boolean" }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["primary", "candidates"],
+      "properties": {
+        "primary": { "type": ["string", "null"] },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["method_id", "score"],
+            "properties": {
+              "method_id": { "type": "string", "pattern": "^m_[a-z0-9_]+$" },
+              "score": { "type": "number" }
+            }
+          }
+        }
+      }
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "task_id": { "type": "string" },
+        "split": { "enum": ["dev", "test", "holdout"] }
+      }
+    }
+  },
+  "$defs": {
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "name", "digest", "num_ctx", "temperature", "seed"],
+      "properties": {
+        "role": { "enum": ["planner", "executor", "verifier", "embedding"] },
+        "name": { "type": "string", "minLength": 1 },
+        "digest": { "type": ["string", "null"] },
+        "num_ctx": { "type": "integer", "minimum": 1 },
+        "temperature": { "type": "number", "minimum": 0 },
+        "seed": { "type": "integer" }
+      }
+    },
+    "method": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method_id", "version", "card_hash"],
+      "properties": {
+        "method_id": { "type": "string", "pattern": "^m_[a-z0-9_]+$" },
+        "version": { "type": "string", "pattern": "^[0-9]+[.][0-9]+[.][0-9]+$" },
+        "card_hash": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
+      }
+    },
+    "prompt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "system_hash", "decode_schema_hash"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "system_hash": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+        "decode_schema_hash": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" }
+      }
+    }
+  }
+}

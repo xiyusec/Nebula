@@ -219,7 +219,10 @@
           "items": { "$ref": "#/$defs/model_ref" }
         },
         "redactions_applied": { "type": "boolean" },
-        "replayable": { "type": "boolean" }
+        "replayable": { "type": "boolean" },
+        "run_id": { "type": "string", "pattern": "^run_[A-Za-z0-9_]+$" },
+        "replay_of": { "type": "string", "pattern": "^run_[A-Za-z0-9_]+$" },
+        "replay_mode": { "enum": ["offline", "verify", "full"] }
       }
     }
   }

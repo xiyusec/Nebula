@@ -136,8 +136,8 @@ runs/20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 14 项，离线，不需要 Ollama/Tavily
-python3 scripts/validate.py                # 契约、示例、30 张卡、交叉引用
+python3 -m unittest discover -s tests -v   # 33 项，离线，不需要 Ollama/Tavily
+python3 scripts/validate.py                # 57 项：契约、示例、评测任务、30 张卡、交叉引用
 ```
 
 端到端测试用 `FakeLLM` 注入确定性的意图与核验结果，用 `fixtures/mock` 模拟搜索/抓取，验证：
@@ -148,6 +148,10 @@ python3 scripts/validate.py                # 契约、示例、30 张卡、交�
 - 证据包/结论卡 Schema
 - 引用覆盖率、冲突状态、审计产物落盘
 - 无证据时返回 `blocked` 而不是编造
+- `run.json`、`model_outputs/`、`cache/` 落盘
+- `replay offline` 无实质差异；`replay verify/full` 使用缓存
+- `diff_runs` 识别实质变化并忽略时间戳
+- `eval run` / `eval report` 的指标与报告
 
 ## 已知限制
 
@@ -158,17 +162,42 @@ python3 scripts/validate.py                # 契约、示例、30 张卡、交�
 - **mock 只替代搜索/抓取**：LLM 仍需 Ollama；没有 `--llm mock`。
 - **结论未经人工复核**：置信度是启发式，不是统计校准。
 
-## 下一步
+## v0.2：可回放与可评测（已实现）
 
-v0.2 设计已定为**可回放与可评测**：先补运行清单、Provider 缓存、模型输出记录、`replay` / `eval` 命令与 20 条真实任务基线，再决定通用 `MethodRunner` 的形态。
+v0.2 在原有核验链路之上增加了运行清单、Provider 缓存、模型输出记录、回放与评测；原有命令、产物路径与 `0.1.0` 契约保持不变。设计见 [`docs/v0.2-design.md`](docs/v0.2-design.md)。
 
-详见 [`docs/v0.2-design.md`](docs/v0.2-design.md)。概要：
+一次 `run` 现在会额外生成：
 
-1. `run.json`：记录代码、模型、提示词、方法卡、Schema、Provider、预算与产物哈希。
-2. `model_outputs/` + `cache/`：保留模型原始输出与搜索/抓取响应，支持离线重放。
-3. `replay --mode offline|verify|full` 与结构化 diff。
-4. `eval run` / `eval report`：任务夹具、指标与失败分类。
-5. 20 条真实核验任务基线；达标后再进入 v0.3。
+```text
+runs/<run>/
+├── run.json              # 代码/模型/提示词/方法卡/Schema/Provider/预算/产物哈希
+├── model_outputs/        # 01_intent.json · 02_queries.json · 03_verify.json
+└── cache/                # search/ 与 extract/ 的 Provider 响应
+```
+
+回放与评测：
+
+```bash
+# 离线：不联网、不调用模型，按已记录的核验输出重新组装结论
+python3 -m intentcompiler replay runs/<run> --mode offline
+
+# 半离线：用已存证据重跑核验模型
+python3 -m intentcompiler replay runs/<run> --mode verify
+
+# 全量：从缓存重放搜索/抓取，再跑模型
+python3 -m intentcompiler replay runs/<run> --mode full
+
+# 与另一次运行比较，退出码 0=无实质差异，1=有实质差异，2=回放失败
+python3 -m intentcompiler replay runs/<a> --diff runs/<b>
+
+# 评测：任务 JSONL、批量运行、指标与 Markdown 报告
+python3 -m intentcompiler eval run eval/tasks/dev.jsonl --provider mock
+python3 -m intentcompiler eval report evals/<eval_id>
+```
+
+`run` 新增 `--cache record|replay|live|auto`、`--seed` 与调试用 `--no-manifest`。旧 v0.1 运行目录没有 `run.json`，`replay` 会明确报错。
+
+评测指标包括意图类型准确率、路由 top-3 命中率、引用覆盖率、决策充分率、blocked/partial 率、成本与延迟分位、低可信降权率、离线回放通过率。20 条真实任务基线仍需在具备 Ollama 与 Tavily 的环境中补齐。
 
 其他候选方向（通用 `MethodRunner`、FTS5 + 向量检索、`m_draft` / `m_citation` 写作链）留到 v0.3+。
 

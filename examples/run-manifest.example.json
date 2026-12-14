@@ -1,0 +1,116 @@
+{
+  "schema_version": "0.2.0",
+  "run_id": "run_20261214T010203040506Z_int_20261214_ab12cd",
+  "intent_id": "int_20261214_ab12cd",
+  "created_at": "2026-12-14T01:02:03Z",
+  "completed_at": "2026-12-14T01:02:45Z",
+  "status": "partial",
+  "mode": "live",
+  "command": {
+    "argv": [
+      "python3",
+      "-m",
+      "intentcompiler",
+      "run",
+      "核实睡眠不足是否会显著增加阿尔茨海默病风险"
+    ],
+    "cwd": "/Users/xy/Projects/Nebula"
+  },
+  "environment": {
+    "python": "3.15.0",
+    "platform": "macOS-15.0-arm64",
+    "code": {
+      "git_commit": "9e7fe91",
+      "dirty": false
+    },
+    "ollama": {
+      "host": "http://127.0.0.1:11434",
+      "version": "0.5.0"
+    },
+    "seed": 42
+  },
+  "models": [
+    {
+      "role": "planner",
+      "name": "qwen3.5:4b",
+      "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "num_ctx": 16384,
+      "temperature": 0.0,
+      "seed": 42
+    },
+    {
+      "role": "verifier",
+      "name": "qwen3.5:4b",
+      "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "num_ctx": 16384,
+      "temperature": 0.0,
+      "seed": 42
+    }
+  ],
+  "provider": {
+    "name": "tavily",
+    "kind": "cloud",
+    "endpoint": "https://api.tavily.com"
+  },
+  "methods": [
+    {
+      "method_id": "m_claim_verify",
+      "version": "0.1.0",
+      "card_hash": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    }
+  ],
+  "prompts": [
+    {
+      "name": "intent",
+      "system_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "decode_schema_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  ],
+  "schemas": {
+    "intent": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "evidence": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+    "conclusion": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    "method": "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "budget": {
+    "max_calls": 6,
+    "max_cost_usd": 0.05,
+    "max_sources": 4,
+    "used_calls": 4,
+    "used_cost_usd": 0.009,
+    "elapsed_s": 42.1
+  },
+  "artifacts": {
+    "intent": {
+      "path": "intent.json",
+      "sha256": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+    },
+    "evidence": {
+      "path": "evidence.json",
+      "sha256": "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+    },
+    "conclusion": {
+      "path": "conclusion.json",
+      "sha256": "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+    },
+    "report": {
+      "path": "report.md",
+      "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "trace": {
+      "path": "trace.jsonl",
+      "sha256": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "cache": {
+    "dir": "cache",
+    "search_entries": 2,
+    "extract_entries": 3,
+    "hits": 0,
+    "misses": 5
+  },
+  "replay": {
+    "offline_capable": true,
+    "semantic_version": "0.2.0"
+  }
+}

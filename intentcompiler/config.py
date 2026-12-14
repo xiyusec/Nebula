@@ -44,6 +44,7 @@ class Config:
     temperature: float = 0.0
     num_ctx: int = 16384
     num_predict: int = 2048
+    seed: int = 42
     request_timeout: int = 180
     provider: str = "tavily"
     tavily_api_key: str | None = None
@@ -59,6 +60,7 @@ class Config:
             "temperature": _env_float("IC_TEMPERATURE", 0.0),
             "num_ctx": _env_int("IC_NUM_CTX", 16384),
             "num_predict": _env_int("IC_NUM_PREDICT", 2048),
+            "seed": _env_int("IC_SEED", 42),
             "request_timeout": _env_int("IC_REQUEST_TIMEOUT", 180),
             "provider": os.environ.get("IC_PROVIDER", "tavily"),
             "tavily_api_key": os.environ.get("TAVILY_API_KEY"),

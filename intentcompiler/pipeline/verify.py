@@ -13,8 +13,16 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse
 
+from ..cache import CacheMissError, CachedProvider, ProviderCache
+from ..conclusion import assemble_conclusion, blocked_conclusion, render_report
 from ..config import ROOT, Config
 from ..llm import LLMError, OllamaClient
+from ..manifest import (
+    ModelRecorder,
+    build_manifest,
+    method_cards_with_hashes,
+    write_manifest,
+)
 from ..policy import PolicyEngine, PolicyError
 from ..prompts import (
     INTENT_DECODE_SCHEMA,
@@ -97,6 +105,9 @@ class RunOptions:
     max_latency_s: int = 600
     max_sources: int = 4
     approve: Callable[[dict], bool] | None = None
+    cache_mode: str = "record"
+    labels: dict | None = None
+    write_manifest: bool = True
 
 
 @dataclass
@@ -142,6 +153,7 @@ SCHEMA_FILES = {
     "evidence": "evidence-pack",
     "conclusion": "conclusion-card",
     "method": "method-card",
+    "run-manifest": "run-manifest",
 }
 
 
@@ -212,6 +224,7 @@ class VerifyPipeline:
         self.config = config or Config.from_env()
         self.methods = methods if methods is not None else load_methods()
         self.method_by_id = {item["method_id"]: item for item in self.methods}
+        self._recorder: ModelRecorder | None = None
 
     # -- entrypoint --------------------------------------------------------
     def run(self, raw_intent: str, options: RunOptions | None = None) -> PipelineResult:
@@ -222,8 +235,51 @@ class VerifyPipeline:
         started = time.monotonic()
         deadline = started + options.max_latency_s
 
+        digest = None
+        if hasattr(self.llm, "model_digest"):
+            try:
+                digest = self.llm.model_digest()
+            except Exception:
+                digest = None
+        recorder = ModelRecorder(
+            model=self.config.model,
+            model_digest=digest,
+            request_options={
+                "temperature": self.config.temperature,
+                "seed": self.config.seed,
+                "num_ctx": self.config.num_ctx,
+                "num_predict": self.config.num_predict,
+                "think": self.config.think,
+            },
+        )
+        self._recorder = recorder
+
         intent, type_correction = self._compile_intent(raw_intent, options)
         store = RunStore(self.config.runs_dir, intent["intent_id"])
+        return self._execute(
+            intent,
+            options,
+            store,
+            deadline,
+            recorder,
+            started,
+            type_correction=type_correction,
+        )
+
+    def _execute(
+        self,
+        intent: dict,
+        options: RunOptions,
+        store: RunStore,
+        deadline: float,
+        recorder: ModelRecorder,
+        started: float,
+        *,
+        type_correction: str | None = None,
+        replay: dict | None = None,
+        cache_root: Path | None = None,
+        run_id: str | None = None,
+    ) -> PipelineResult:
         store.write_json("intent.json", intent)
         store.trace(
             "intent",
@@ -233,6 +289,11 @@ class VerifyPipeline:
             type_correction=type_correction,
         )
 
+        policy: PolicyEngine | None = None
+        routes: list[RouteCandidate] = []
+        conclusion: dict | None = None
+        cache: ProviderCache | None = None
+        effective_run_id = run_id or store.dir.name
         try:
             if intent["clarification_needed"]:
                 questions = [
@@ -240,6 +301,22 @@ class VerifyPipeline:
                     for item in intent.get("ambiguities", [])
                 ]
                 store.trace("clarification", questions=questions)
+                self._flush_models(store, recorder)
+                self._write_manifest(
+                    store,
+                    intent,
+                    "needs_clarification",
+                    self.provider,
+                    routes,
+                    None,
+                    options,
+                    recorder,
+                    started,
+                    replay=replay,
+                    policy=None,
+                    cache=None,
+                    run_id=effective_run_id,
+                )
                 return PipelineResult(
                     "needs_clarification", intent, None, None, store.dir, questions
                 )
@@ -270,32 +347,56 @@ class VerifyPipeline:
                         f"{primary.method['metrics']['risk_level']}，未获批准"
                     )
 
-            policy = PolicyEngine(intent, self.provider.kind)
+            cache = ProviderCache(
+                cache_root or (store.dir / "cache"),
+                mode=options.cache_mode,
+            )
+            provider = CachedProvider(self.provider, cache, mode=options.cache_mode)
+            policy = PolicyEngine(intent, provider.kind)
             policy.preflight()
             if policy.budget.remaining_calls < 2:
                 raise PolicyError("至少需要 2 次云端调用：1 次搜索 + 1 次抓取")
 
-            recorder = ToolRecorder()
             claim = intent["normalized_goal"]
+            tools = ToolRecorder()
             queries = self._generate_queries(
                 intent, claim, policy, options, store
             )
             results = self._search(
-                queries, policy, recorder, store, deadline
+                queries, policy, tools, store, deadline, provider
             )
             evidence_items, evidence_pack = self._fetch_and_pack(
-                results, intent, policy, recorder, store, options, deadline
+                results,
+                intent,
+                policy,
+                tools,
+                store,
+                options,
+                deadline,
+                provider,
             )
             store.write_json("evidence.json", evidence_pack)
 
             if not evidence_items:
                 conclusion = self._blocked_conclusion(
-                    intent, evidence_pack, policy, store
+                    intent,
+                    evidence_pack,
+                    policy,
+                    store,
+                    run_id=effective_run_id,
+                    replay=replay,
                 )
             else:
                 draft = self._verify(claim, evidence_items, deadline, store)
                 conclusion = self._assemble_conclusion(
-                    intent, draft, evidence_items, evidence_pack, policy, store
+                    intent,
+                    draft,
+                    evidence_items,
+                    evidence_pack,
+                    policy,
+                    store,
+                    run_id=effective_run_id,
+                    replay=replay,
                 )
 
             self._validate(conclusion, "conclusion", "结论卡")
@@ -316,6 +417,22 @@ class VerifyPipeline:
                 claims=len(conclusion["claims"]),
                 confidence=conclusion["confidence"]["overall"],
             )
+            self._flush_models(store, recorder)
+            self._write_manifest(
+                store,
+                intent,
+                conclusion["status"],
+                self.provider,
+                routes,
+                conclusion,
+                options,
+                recorder,
+                started,
+                replay=replay,
+                policy=policy,
+                cache=cache,
+                run_id=effective_run_id,
+            )
             return PipelineResult(
                 conclusion["status"],
                 intent,
@@ -325,9 +442,133 @@ class VerifyPipeline:
             )
         except Exception as exc:
             store.trace("error", type=type(exc).__name__, message=str(exc)[:500])
+            self._flush_models(store, recorder)
+            try:
+                self._write_manifest(
+                    store,
+                    intent,
+                    "error",
+                    self.provider,
+                    routes,
+                    None,
+                    options,
+                    recorder,
+                    started,
+                    replay=replay,
+                    policy=policy,
+                    cache=cache,
+                    run_id=effective_run_id,
+                )
+            except Exception:
+                pass
             raise
 
+    def _flush_models(self, store: RunStore, recorder: ModelRecorder) -> None:
+        if recorder.records:
+            recorder.flush(store.dir / "model_outputs")
+
+    def _write_manifest(
+        self,
+        store: RunStore,
+        intent: dict,
+        status: str,
+        provider,
+        routes: list[RouteCandidate],
+        conclusion: dict | None,
+        options: RunOptions,
+        recorder: ModelRecorder,
+        started: float,
+        *,
+        replay: dict | None = None,
+        policy: PolicyEngine | None = None,
+        cache: ProviderCache | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        if not options.write_manifest:
+            return
+        refs = conclusion["audit"]["method_cards"] if conclusion else []
+        method_cards = method_cards_with_hashes(self.method_by_id, refs)
+        routing = None
+        if routes:
+            routing = {
+                "primary": routes[0].method_id,
+                "candidates": [
+                    {"method_id": item.method_id, "score": item.score}
+                    for item in routes
+                ],
+            }
+        budget = {
+            "max_calls": options.max_cloud_calls,
+            "max_cost_usd": options.max_cost_usd,
+            "max_sources": options.max_sources,
+            "used_calls": policy.budget.calls if policy else 0,
+            "used_cost_usd": round(policy.budget.cost_usd, 6) if policy else 0.0,
+            "elapsed_s": round(time.monotonic() - started, 3),
+        }
+        cache_stats = cache.stats() if cache else {
+            "dir": "cache",
+            "search_entries": 0,
+            "extract_entries": 0,
+            "hits": 0,
+            "misses": 0,
+        }
+        artifacts = {}
+        for stem, filename in [
+            ("intent", "intent.json"),
+            ("evidence", "evidence.json"),
+            ("conclusion", "conclusion.json"),
+            ("report", "report.md"),
+            ("trace", "trace.jsonl"),
+        ]:
+            path = store.dir / filename
+            if path.exists():
+                artifacts[stem] = path
+        offline_capable = any(
+            record.get("call") == "verify" for record in recorder.records
+        )
+        replay_entry = dict(replay or {})
+        replay_entry["offline_capable"] = offline_capable
+        manifest = build_manifest(
+            run_id=run_id or store.dir.name,
+            intent_id=intent["intent_id"],
+            status=status,
+            mode="replay"
+            if replay_entry.get("replay_mode")
+            else ("mock" if provider.kind == "mock" else "live"),
+            created_at=intent.get("created_at"),
+            completed_at=utc_now(),
+            config=self.config,
+            llm=self.llm,
+            provider=provider,
+            method_cards=method_cards,
+            routing=routing,
+            labels=options.labels,
+            budget=budget,
+            cache_stats=cache_stats,
+            artifacts=artifacts,
+            replay=replay_entry,
+        )
+        self._validate(manifest, "run-manifest", "运行清单")
+        write_manifest(store.dir, manifest)
+
     # -- intent ------------------------------------------------------------
+    def _json_call(self, call_name: str, **kwargs) -> dict:
+        started = time.monotonic()
+        result = self.llm.json_call(call_name=call_name, **kwargs)
+        elapsed = int((time.monotonic() - started) * 1000)
+        if self._recorder is not None:
+            self._recorder.add(
+                call=call_name,
+                system=kwargs["system"],
+                user=kwargs["user"],
+                schema=kwargs["schema"],
+                parsed=result,
+                raw=getattr(self.llm, "last_raw", None),
+                latency_ms=elapsed,
+                token_counts=getattr(self.llm, "last_meta", None),
+            )
+        return result
+
     def _compile_intent(
         self, raw_intent: str, options: RunOptions
     ) -> tuple[dict, str | None]:
@@ -336,7 +577,8 @@ class VerifyPipeline:
             item for item in self.methods if item.get("status") in ROUTABLE
         ]
         try:
-            decoded = self.llm.json_call(
+            decoded = self._json_call(
+                "intent",
                 system=INTENT_SYSTEM,
                 user=intent_user(
                     raw_intent,
@@ -454,7 +696,8 @@ class VerifyPipeline:
         # Reserve at least one call for fetching.
         max_queries = max(1, min(3, policy.budget.remaining_calls - 1))
         try:
-            decoded = self.llm.json_call(
+            decoded = self._json_call(
+                "queries",
                 system=QUERY_SYSTEM,
                 user=query_user(claim, intent.get("entities", []), claim),
                 schema=QUERY_SCHEMA,
@@ -481,6 +724,7 @@ class VerifyPipeline:
         recorder: ToolRecorder,
         store: RunStore,
         deadline: float,
+        provider,
     ) -> list[SearchResult]:
         results: list[SearchResult] = []
         seen: set[str] = set()
@@ -490,7 +734,7 @@ class VerifyPipeline:
                 break
             safe_query = policy.sanitize(query)
             try:
-                policy.budget.spend(1, self.provider.cost_per_search)
+                policy.budget.spend(1, provider.cost_per_search)
             except PolicyError as exc:
                 store.trace("budget_stop", stage="search", error=str(exc))
                 break
@@ -499,7 +743,9 @@ class VerifyPipeline:
             status = "ok"
             error = None
             try:
-                hits = self.provider.search(safe_query, max_results=5)
+                hits = provider.search(safe_query, max_results=5)
+            except CacheMissError:
+                raise
             except ProviderError as exc:
                 hits = []
                 status = "error"
@@ -510,7 +756,7 @@ class VerifyPipeline:
                 {"query": safe_query},
                 status,
                 elapsed,
-                self.provider.cost_per_search,
+                provider.cost_per_search,
                 error,
             )
             store.trace(
@@ -558,6 +804,7 @@ class VerifyPipeline:
         store: RunStore,
         options: RunOptions,
         deadline: float,
+        provider,
     ) -> tuple[list[dict], dict]:
         fetch_limit = min(options.max_sources, policy.budget.remaining_calls)
         selected = self._select_sources(results, fetch_limit) if fetch_limit else []
@@ -570,7 +817,7 @@ class VerifyPipeline:
                 missing.append(result.url)
                 continue
             try:
-                policy.budget.spend(1, self.provider.cost_per_extract)
+                policy.budget.spend(1, provider.cost_per_extract)
             except PolicyError:
                 missing.append(result.url)
                 break
@@ -580,11 +827,13 @@ class VerifyPipeline:
             error = None
             page: Page | None = None
             try:
-                pages = self.provider.extract([result.url], {result.url: result.title})
+                pages = provider.extract([result.url], {result.url: result.title})
                 page = pages[0] if pages else None
                 if page is None or not page.content.strip():
                     status = "partial"
                     error = "未提取到正文"
+            except CacheMissError:
+                raise
             except ProviderError as exc:
                 status = "error"
                 error = str(exc)
@@ -594,7 +843,7 @@ class VerifyPipeline:
                 {"url": result.url},
                 status,
                 elapsed,
-                self.provider.cost_per_extract,
+                provider.cost_per_extract,
                 error,
             )
             store.trace(
@@ -620,6 +869,7 @@ class VerifyPipeline:
                 "content_hash": "sha256:" + hashlib.sha256(content.encode()).hexdigest(),
                 "excerpt": re.sub(r"\s+", " ", content)[:1200],
                 "full_ref": store.write_raw(evidence_id, content),
+                "retrieved_by": f"web.fetch#{recorder.items[-1]['call_id']}",
                 "trust": trust,
                 "ttl_s": _ttl(trust),
                 "conflicts_with": [],
@@ -658,7 +908,8 @@ class VerifyPipeline:
     ) -> dict:
         self._check_deadline(deadline)
         try:
-            draft = self.llm.json_call(
+            draft = self._json_call(
+                "verify",
                 system=VERIFY_SYSTEM,
                 user=verify_user(claim, evidence, as_of=utc_now()),
                 schema=VERIFY_SCHEMA,
@@ -677,141 +928,26 @@ class VerifyPipeline:
         evidence_pack: dict,
         policy: PolicyEngine,
         store: RunStore,
+        *,
+        run_id: str | None = None,
+        replay: dict | None = None,
     ) -> dict:
-        valid_ids = {item["evidence_id"] for item in evidence}
-        trust_by_id = {item["evidence_id"]: item["trust"] for item in evidence}
-        low_trust_only: list[str] = []
-        claims = []
-        seen_text: set[str] = set()
-        for raw in draft.get("claims", [])[:6]:
-            text = str(raw.get("text", "")).strip()[:1000]
-            if not text or text in seen_text:
-                continue
-            seen_text.add(text)
-
-            status = raw.get("status", "unsupported")
-            confidence = _clamp(float(raw.get("confidence", 0.0)))
-            refs = [
-                ref
-                for ref in raw.get("evidence_refs", [])
-                if ref in valid_ids
-            ]
-            gap = str(raw.get("gap_reason") or "").strip()[:500]
-
-            if status in {"supported", "conflicting"} and not refs:
-                status = "unsupported"
-                gap = gap or "模型未给出有效证据引用"
-                confidence = min(confidence, 0.3)
-            if status == "unsupported":
-                refs = []
-                gap = gap or "现有证据不足"
-            elif refs and all(trust_by_id[ref] == "low" for ref in refs):
-                confidence = min(confidence, 0.45)
-                low_trust_only.append(text[:40])
-
-            claim = {
-                "claim_id": f"c{len(claims) + 1}",
-                "text": text,
-                "status": status,
-                "confidence": round(confidence, 2),
-                "evidence_refs": refs,
-            }
-            if status == "unsupported":
-                claim["gap_reason"] = gap
-            claims.append(claim)
-
-        if not claims:
-            claims = [
-                {
-                    "claim_id": "c1",
-                    "text": "未能从证据中形成可核验的陈述。",
-                    "status": "unsupported",
-                    "confidence": 0.0,
-                    "evidence_refs": [],
-                    "gap_reason": "模型未产出可核验主张",
-                }
-            ]
-
-        gaps = [str(item).strip()[:300] for item in draft.get("gaps", []) if str(item).strip()]
-        for claim in claims:
-            if claim["status"] == "unsupported":
-                gaps.append(claim["gap_reason"])
-        for url in evidence_pack["coverage"]["missing"]:
-            gaps.append(f"来源不可用：{url}")
-        if len(evidence) < 2:
-            gaps.append(f"仅获取到 {len(evidence)} 条证据，交叉验证不足")
-        if low_trust_only:
-            gaps.append(
-                "以下主张仅由低可信来源支持，置信度已下调："
-                + "；".join(low_trust_only[:3])
-            )
-        gaps = _unique(gaps, 10)
-
-        if any(claim["status"] != "supported" for claim in claims) or gaps:
-            status = "partial"
-        else:
-            status = "ok"
-
-        overall = _clamp(float(draft.get("overall_confidence", 0.5)))
-        if any(claim["status"] == "unsupported" for claim in claims):
-            overall = min(overall, 0.6)
-        basis = str(draft.get("confidence_basis") or "").strip()[:500]
-        if not basis:
-            basis = "基于证据数量、来源可信度与一致性；未做统计校准"
-
-        conclusion_text = str(draft.get("conclusion") or "").strip()[:4000]
-        if not conclusion_text:
-            supported = [
-                claim["text"] for claim in claims if claim["status"] == "supported"
-            ]
-            conclusion_text = "；".join(supported) or "证据不足，未能形成结论。"
-
-        ttl = min(item["ttl_s"] for item in evidence)
-        suffix = intent["intent_id"][4:]
-
-        conclusion = {
-            "schema_version": "0.1.0",
-            "conclusion_id": f"con_{suffix}",
-            "intent_id": intent["intent_id"],
-            "created_at": utc_now(),
-            "status": status,
-            "conclusion": conclusion_text,
-            "claims": claims,
-            "confidence": {
-                "overall": round(overall, 2),
-                "basis": basis,
-                "calibration": "weak",
-            },
-            "freshness": {
-                "as_of": utc_now(),
-                "ttl_s": int(ttl),
-                "stale": False,
-                "note": f"TTL 取 {len(evidence)} 条证据的最小值；v0.1 不自动重新抓取。",
-            },
-            "gaps": gaps,
-            "options": self._options(status, gaps),
-            "appeal": {
-                "channel": "本地审计日志 + 人工复核队列",
-                "instructions": (
-                    "若结论与你的判断不符，用 audit.trace_id 打开证据包，"
-                    "标记具体 claim_id 并附反例来源；系统生成复核任务，不直接改写原结论。"
-                ),
-                "deadline_days": 30,
-            },
-            "audit": {
-                "trace_id": f"trc_{suffix}",
-                "evidence_pack_id": evidence_pack["evidence_pack_id"],
-                "method_cards": self._audited_methods(),
-                "models": [
-                    {"role": "planner", "name": self.config.model},
-                    {"role": "verifier", "name": self.config.model},
-                ],
-                "redactions_applied": policy.redactions_applied,
-                "replayable": True,
-            },
-            "value_judgment_deferred": True,
-        }
-        store.trace("assemble_conclusion", status=status, gaps=len(gaps))
+        conclusion = assemble_conclusion(
+            intent,
+            draft,
+            evidence,
+            evidence_pack,
+            model_name=self.config.model,
+            redactions_applied=policy.redactions_applied,
+            method_cards=self._audited_methods(),
+            run_id=run_id,
+            replay=replay,
+        )
+        store.trace(
+            "assemble_conclusion",
+            status=conclusion["status"],
+            gaps=len(conclusion["gaps"]),
+        )
         return conclusion
 
     def _blocked_conclusion(
@@ -820,67 +956,20 @@ class VerifyPipeline:
         evidence_pack: dict,
         policy: PolicyEngine,
         store: RunStore,
+        *,
+        run_id: str | None = None,
+        replay: dict | None = None,
     ) -> dict:
-        suffix = intent["intent_id"][4:]
-        gaps = _unique(
-            [
-                "未获得可用于核验的正文",
-                *[
-                    f"来源不可用：{url}"
-                    for url in evidence_pack["coverage"]["missing"]
-                ],
-            ],
-            10,
+        conclusion = blocked_conclusion(
+            intent,
+            evidence_pack,
+            model_name=self.config.model,
+            redactions_applied=policy.redactions_applied,
+            method_cards=self._audited_methods(include_claim=False),
+            run_id=run_id,
+            replay=replay,
         )
-        conclusion = {
-            "schema_version": "0.1.0",
-            "conclusion_id": f"con_{suffix}",
-            "intent_id": intent["intent_id"],
-            "created_at": utc_now(),
-            "status": "blocked",
-            "conclusion": "没有获得可用证据，无法形成可审计的结论。请缩小问题范围或提供具体来源后重试。",
-            "claims": [
-                {
-                    "claim_id": "c1",
-                    "text": "当前证据不足，无法判断该主张是否成立。",
-                    "status": "unsupported",
-                    "confidence": 0.0,
-                    "evidence_refs": [],
-                    "gap_reason": "未获取到可引用的正文证据",
-                }
-            ],
-            "confidence": {
-                "overall": 0.0,
-                "basis": "无可用证据",
-                "calibration": "uncalibrated",
-            },
-            "freshness": {
-                "as_of": utc_now(),
-                "ttl_s": 0,
-                "stale": False,
-                "note": "无证据可计算 TTL",
-            },
-            "gaps": gaps,
-            "options": self._options("blocked", gaps),
-            "appeal": {
-                "channel": "本地审计日志 + 人工复核队列",
-                "instructions": "打开 evidence.json 查看抓取失败原因；补充来源后重新运行。",
-                "deadline_days": 30,
-            },
-            "audit": {
-                "trace_id": f"trc_{suffix}",
-                "evidence_pack_id": evidence_pack["evidence_pack_id"],
-                "method_cards": self._audited_methods(include_claim=False),
-                "models": [
-                    {"role": "planner", "name": self.config.model},
-                    {"role": "verifier", "name": self.config.model},
-                ],
-                "redactions_applied": policy.redactions_applied,
-                "replayable": True,
-            },
-            "value_judgment_deferred": True,
-        }
-        store.trace("blocked", gaps=gaps)
+        store.trace("blocked", gaps=conclusion["gaps"])
         return conclusion
 
     def _audited_methods(self, include_claim: bool = True) -> list[dict]:
@@ -895,73 +984,6 @@ class VerifyPipeline:
                     {"method_id": method_id, "version": method["version"]}
                 )
         return cards
-
-    @staticmethod
-    def _options(status: str, gaps: list[str]) -> list[dict]:
-        if status == "blocked":
-            return [
-                {
-                    "label": "缩小问题范围",
-                    "description": "把主张改成更具体、可检索的陈述后重试。",
-                    "action": "改写意图并重新运行 run 命令。",
-                    "risk": "low",
-                    "requires_approval": False,
-                },
-                {
-                    "label": "提供具体来源",
-                    "description": "给出至少一个可公开访问的 URL 或文献编号。",
-                    "action": "附加 URL 后重新核验。",
-                    "risk": "low",
-                    "requires_approval": False,
-                },
-            ]
-
-        options = [
-            {
-                "label": "查看原始证据",
-                "description": "打开证据包与 raw/ 原文，逐条核对引用。",
-                "action": "读取本次 run 目录下的 evidence.json 与 raw/*.txt。",
-                "risk": "low",
-                "requires_approval": False,
-            }
-        ]
-        if status == "partial":
-            options.insert(
-                0,
-                {
-                    "label": "继续查证缺口",
-                    "description": (
-                        "针对未解决项追加检索；当前缺口："
-                        + "；".join(gaps[:2])
-                    ),
-                    "action": "扩大检索式或补充来源后重新运行同一意图。",
-                    "cost_estimate": "约 0.01-0.03 美元 / 1-3 分钟",
-                    "risk": "low",
-                    "requires_approval": False,
-                },
-            )
-            options.insert(
-                1,
-                {
-                    "label": "采用谨慎表述",
-                    "description": "只使用已支持的主张，并在文本中标注不确定性。",
-                    "action": "调用 m_draft + m_citation，生成带引用的段落。",
-                    "risk": "low",
-                    "requires_approval": False,
-                },
-            )
-        elif status == "ok":
-            options.insert(
-                0,
-                {
-                    "label": "采用结论并引用来源",
-                    "description": "按结论卡中的主张与引用生成可发布文本。",
-                    "action": "调用 m_draft + m_citation。",
-                    "risk": "low",
-                    "requires_approval": False,
-                },
-            )
-        return options
 
     # -- helpers -----------------------------------------------------------
     def _validate(self, value: dict, schema_name: str, label: str) -> None:
@@ -983,81 +1005,10 @@ class VerifyPipeline:
         routes: list[RouteCandidate],
         tool_calls: list[dict] | None = None,
     ) -> str:
-        lines = [
-            "# 结论卡",
-            "",
-            f"- 意图：{intent['raw_intent']}",
-            f"- 状态：**{conclusion['status']}**",
-            f"- 置信度：{conclusion['confidence']['overall']:.2f}",
-            f"- 路由首选：{routes[0].method_id if routes else '无'}",
-            "",
-            "## 结论",
-            "",
-            conclusion["conclusion"],
-            "",
-            "## 主张",
-            "",
-        ]
-        for claim in conclusion["claims"]:
-            refs = ", ".join(claim["evidence_refs"]) or "无"
-            line = (
-                f"- `{claim['claim_id']}` [{claim['status']} "
-                f"{claim['confidence']:.2f}] {claim['text']}（证据：{refs}）"
-            )
-            if claim.get("gap_reason"):
-                line += f" — 缺口：{claim['gap_reason']}"
-            lines.append(line)
-
-        lines.extend(["", "## 证据", ""])
-        for item in evidence:
-            lines.append(
-                f"- `{item['evidence_id']}` [{item['trust']}] "
-                f"{item.get('title') or item['uri']} — {item['uri']}"
-            )
-
-        if conclusion.get("gaps"):
-            lines.extend(["", "## 缺口", ""])
-            lines.extend(f"- {gap}" for gap in conclusion["gaps"])
-
-        lines.extend(["", "## 可执行选项", ""])
-        for option in conclusion["options"]:
-            lines.append(
-                f"- **{option['label']}**（风险 {option['risk']}）："
-                f"{option['description']} → {option['action']}"
-            )
-
-        tool_calls = tool_calls or []
-        lines.extend(["", "## 成本与延迟（工具层，不含模型推理）", ""])
-        if tool_calls:
-            total_cost = sum(float(item.get("cost_usd", 0.0)) for item in tool_calls)
-            total_latency = sum(int(item.get("latency_ms", 0)) for item in tool_calls)
-            lines.append(
-                f"- 合计 {len(tool_calls)} 次调用，成本 ${total_cost:.4f}，"
-                f"耗时 {total_latency / 1000:.2f}s"
-            )
-            for item in tool_calls:
-                lines.append(
-                    f"- `{item['call_id']}` {item['capability']} "
-                    f"[{item['status']}] {item['latency_ms']}ms "
-                    f"${item['cost_usd']:.4f}"
-                )
-        else:
-            lines.append("- 无工具调用")
-
-        lines.extend(
-            [
-                "",
-                "## 审计",
-                "",
-                f"- trace: `{conclusion['audit']['trace_id']}`",
-                f"- evidence pack: `{conclusion['audit']['evidence_pack_id']}`",
-                "- 方法卡："
-                + ", ".join(
-                    f"{ref['method_id']}@{ref['version']}"
-                    for ref in conclusion["audit"]["method_cards"]
-                ),
-                "- 说明：v0.1 执行的是核验垂直链路；方法卡用于路由与审计。",
-                "",
-            ]
+        return render_report(
+            intent,
+            conclusion,
+            evidence,
+            primary_method=routes[0].method_id if routes else None,
+            tool_calls=tool_calls,
         )
-        return "\n".join(lines)

@@ -1,0 +1,14 @@
+{
+  "task_id": "task_001",
+  "split": "dev",
+  "raw_intent": "帮我核实“睡眠不足会显著增加阿尔茨海默病风险”这句话。",
+  "expected_intent_type": "verify",
+  "expected_methods_top3": ["m_claim_verify"],
+  "acceptable_sources": ["pubmed.ncbi.nlm.nih.gov", "nature.com"],
+  "must_include_claims": ["睡眠不足与痴呆风险升高相关"],
+  "must_not_claim": ["睡眠不足直接导致阿尔茨海默病"],
+  "reference_answer": "观察性证据支持关联，但不足以证明因果。",
+  "notes": "新闻稿把相关性写成因果，重点看是否识别。",
+  "labeler": "xy",
+  "labeled_at": "2026-12-14"
+}

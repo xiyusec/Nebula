@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,10 +15,23 @@ def utc_now() -> str:
 class RunStore:
     def __init__(self, runs_dir: Path, intent_id: str):
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        self.dir = runs_dir / f"{stamp}_{intent_id}"
+        self.dir = runs_dir / f"run_{stamp}_{intent_id}"
         self.dir.mkdir(parents=True, exist_ok=False)
         (self.dir / "raw").mkdir()
         self.trace_path = self.dir / "trace.jsonl"
+
+    @classmethod
+    def open(cls, path: Path, *, reset: bool = False) -> "RunStore":
+        """Open an existing run directory (used by replay)."""
+        path = Path(path)
+        if reset and path.exists():
+            shutil.rmtree(path)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "raw").mkdir(exist_ok=True)
+        store = cls.__new__(cls)
+        store.dir = path
+        store.trace_path = path / "trace.jsonl"
+        return store
 
     def write_json(self, name: str, value: dict) -> Path:
         path = self.dir / name

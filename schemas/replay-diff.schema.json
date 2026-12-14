@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intentcompiler.local/schemas/replay-diff.schema.json",
+  "title": "Replay Diff v0.2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "base_run",
+    "target_run",
+    "mode",
+    "material",
+    "summary",
+    "changes"
+  ],
+  "properties": {
+    "schema_version": { "const": "0.2.0" },
+    "base_run": { "type": "string", "minLength": 1 },
+    "target_run": { "type": "string", "minLength": 1 },
+    "mode": { "enum": ["offline", "verify", "full"] },
+    "material": { "type": "boolean" },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status_changed",
+        "claims_added",
+        "claims_removed",
+        "claims_changed",
+        "refs_changed",
+        "confidence_delta",
+        "gaps_added",
+        "gaps_removed"
+      ],
+      "properties": {
+        "status_changed": { "type": "boolean" },
+        "claims_added": { "type": "integer", "minimum": 0 },
+        "claims_removed": { "type": "integer", "minimum": 0 },
+        "claims_changed": { "type": "integer", "minimum": 0 },
+        "refs_changed": { "type": "integer", "minimum": 0 },
+        "confidence_delta": { "type": "number", "minimum": 0 },
+        "gaps_added": { "type": "integer", "minimum": 0 },
+        "gaps_removed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "before", "after", "material"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "before": {},
+          "after": {},
+          "material": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

@@ -47,6 +47,47 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--think", action="store_true", help="启用模型思考模式")
     run.add_argument("--yes", action="store_true", help="高风险方法自动批准")
     run.add_argument("--json", action="store_true", help="只输出结论卡 JSON")
+    run.add_argument(
+        "--cache",
+        choices=["record", "replay", "live", "auto"],
+        default="record",
+        help="Provider 缓存模式（默认 record）",
+    )
+    run.add_argument("--seed", type=int, default=None, help="模型随机种子")
+    run.add_argument("--no-manifest", action="store_true", help="调试用：不写 run.json")
+
+    replay = sub.add_parser("replay", help="回放一次运行，并可与另一次运行比较")
+    replay.add_argument("run_dir", help="运行目录")
+    replay.add_argument(
+        "--mode", choices=["offline", "verify", "full"], default="offline"
+    )
+    replay.add_argument("--diff", default=None, help="与之比较的运行目录")
+    replay.add_argument("--out", default=None, help="回放输出目录（默认 <run>/replay）")
+    replay.add_argument("--allow-network", action="store_true", help="full 模式允许缓存未命中时联网")
+    replay.add_argument("--provider", choices=["tavily", "mock"], default=None)
+    replay.add_argument("--model", default=None)
+    replay.add_argument("--ollama-host", default=None)
+    replay.add_argument("--json", action="store_true")
+
+    ev = sub.add_parser("eval", help="批量评测")
+    ev_sub = ev.add_subparsers(dest="eval_command", required=True)
+    ev_run = ev_sub.add_parser("run", help="运行评测任务")
+    ev_run.add_argument("tasks", help="任务 JSONL 文件")
+    ev_run.add_argument("--provider", choices=["tavily", "mock"], default=None)
+    ev_run.add_argument("--model", default=None)
+    ev_run.add_argument("--ollama-host", default=None)
+    ev_run.add_argument("--runs-dir", default=None)
+    ev_run.add_argument("--max-cloud-calls", type=int, default=6)
+    ev_run.add_argument("--max-cost", type=float, default=0.05)
+    ev_run.add_argument("--max-sources", type=int, default=4)
+    ev_run.add_argument("--cache", choices=["record", "replay", "live", "auto"], default="record")
+    ev_run.add_argument("--seed", type=int, default=None)
+    ev_run.add_argument("--yes", action="store_true")
+
+    ev_report = ev_sub.add_parser("report", help="从评测运行目录生成指标与报告")
+    ev_report.add_argument("runs_dir", help="评测运行目录")
+    ev_report.add_argument("--out", default=None, help="报告输出路径（默认 <runs>/report.md）")
+    ev_report.add_argument("--json", action="store_true", help="先输出 metrics.json 路径")
     return parser
 
 
@@ -62,6 +103,8 @@ def _config_from_args(args) -> Config:
         overrides["runs_dir"] = Path(args.runs_dir)
     if getattr(args, "think", False):
         overrides["think"] = True
+    if getattr(args, "seed", None) is not None:
+        overrides["seed"] = args.seed
     return Config.from_env(**overrides)
 
 
@@ -73,6 +116,7 @@ def _llm(config: Config) -> OllamaClient:
         temperature=config.temperature,
         num_ctx=config.num_ctx,
         num_predict=config.num_predict,
+        seed=config.seed,
         timeout=config.request_timeout,
     )
 
@@ -186,6 +230,8 @@ def cmd_run(args) -> int:
         max_latency_s=args.max_latency,
         max_sources=args.max_sources,
         approve=approve,
+        cache_mode=args.cache,
+        write_manifest=not args.no_manifest,
     )
 
     try:
@@ -229,6 +275,150 @@ def cmd_run(args) -> int:
     return 0 if result.status in {"ok", "partial"} else 2
 
 
+def cmd_replay(args) -> int:
+    from .replay import (
+        ReplayError,
+        diff_runs,
+        load_run,
+        replay_full,
+        replay_offline,
+        replay_verify,
+        write_diff,
+    )
+
+    config = _config_from_args(args)
+    run_dir = Path(args.run_dir).expanduser()
+    out = Path(args.out).expanduser() if args.out else None
+
+    try:
+        bundle = load_run(run_dir)
+        if args.mode == "offline":
+            result = replay_offline(bundle, out=out)
+        elif args.mode == "verify":
+            result = replay_verify(bundle, _llm(config), out=out)
+        else:
+            provider = make_provider(
+                config.provider, config.tavily_api_key, ROOT / "fixtures/mock"
+            )
+            result = replay_full(
+                bundle,
+                _llm(config),
+                provider,
+                out=out,
+                allow_network=args.allow_network,
+            )
+    except (ReplayError, PipelineError, ProviderError, LLMError) as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+
+    exit_code = 0
+    if args.diff:
+        try:
+            other = load_run(Path(args.diff).expanduser())
+            replay_bundle = load_run(Path(result["run_dir"]))
+            diff = diff_runs(other, replay_bundle)
+            write_diff(Path(result["run_dir"]) / "diff.json", diff)
+        except (ReplayError, ProviderError) as exc:
+            print(f"错误: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(diff, ensure_ascii=False, indent=2))
+        else:
+            summary = diff["summary"]
+            print(
+                f"回放：{result['run_dir']}  |  差异："
+                f"{'有实质差异' if diff['material'] else '无实质差异'}"
+            )
+            print(
+                f"状态变化={summary['status_changed']} "
+                f"主张新增/删除/变化={summary['claims_added']}/"
+                f"{summary['claims_removed']}/{summary['claims_changed']} "
+                f"引用变化={summary['refs_changed']} "
+                f"置信度差={summary['confidence_delta']}"
+            )
+        exit_code = 1 if diff["material"] else 0
+    elif args.json:
+        print(json.dumps(result["conclusion"], ensure_ascii=False, indent=2))
+    else:
+        conclusion = result["conclusion"]
+        print(
+            f"回放 {args.mode} → {result['run_dir']}  |  "
+            f"状态：{conclusion['status']}  |  "
+            f"置信度：{conclusion['confidence']['overall']:.2f}"
+        )
+        if result.get("degraded"):
+            print("注意：缺少核验模型输出，已退化为校验现有结论。")
+    return exit_code
+
+
+def cmd_eval(args) -> int:
+    from .eval import EvalError, load_tasks, render_report, run_tasks
+
+    if args.eval_command == "report":
+        runs_dir = Path(args.runs_dir).expanduser()
+        try:
+            report = render_report(runs_dir)
+        except EvalError as exc:
+            print(f"错误: {exc}", file=sys.stderr)
+            return 1
+        out = Path(args.out).expanduser() if args.out else runs_dir / "report.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(report, encoding="utf-8")
+        if args.json:
+            print(runs_dir / "metrics.json")
+        else:
+            print(report)
+        return 0
+
+    config = _config_from_args(args)
+    try:
+        tasks = load_tasks(Path(args.tasks).expanduser())
+    except EvalError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        provider = make_provider(
+            config.provider, config.tavily_api_key, ROOT / "fixtures/mock"
+        )
+    except ProviderError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
+
+    options = RunOptions(
+        max_cloud_calls=args.max_cloud_calls,
+        max_cost_usd=args.max_cost,
+        max_sources=args.max_sources,
+        approve=lambda method: True,
+        cache_mode=args.cache,
+    )
+    runs_dir = Path(args.runs_dir).expanduser() if args.runs_dir else None
+    try:
+        summary = run_tasks(
+            tasks,
+            llm=_llm(config),
+            provider=provider,
+            config=config,
+            options=options,
+            runs_dir=runs_dir,
+        )
+    except (EvalError, PipelineError, PolicyError, ProviderError, LLMError) as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
+
+    metrics_path = summary["runs_dir"] / "metrics.json"
+    if args.json:
+        print(metrics_path)
+    else:
+        print(
+            f"完成 {summary['completed']}/{summary['total']} 条任务，"
+            f"错误 {summary['errors']} 条。"
+        )
+        print("指标：", json.dumps(summary["metrics"], ensure_ascii=False))
+        print("运行目录：", summary["runs_dir"])
+    return 0 if summary["completed"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -238,6 +428,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_methods(args)
     if args.command == "run":
         return cmd_run(args)
+    if args.command == "replay":
+        return cmd_replay(args)
+    if args.command == "eval":
+        return cmd_eval(args)
     parser.error("unknown command")
     return 1
 

@@ -99,6 +99,9 @@ def main() -> int:
         "evidence": ROOT / "schemas/evidence-pack.schema.json",
         "conclusion": ROOT / "schemas/conclusion-card.schema.json",
         "method": ROOT / "schemas/method-card.schema.json",
+        "run-manifest": ROOT / "schemas/run-manifest.schema.json",
+        "eval-task": ROOT / "schemas/eval-task.schema.json",
+        "replay-diff": ROOT / "schemas/replay-diff.schema.json",
     }
     schemas = {}
     for name, path in schema_paths.items():
@@ -150,6 +153,9 @@ def main() -> int:
         "intent": ROOT / "examples/intent-card.example.json",
         "evidence": ROOT / "examples/evidence-pack.example.json",
         "conclusion": ROOT / "examples/conclusion-card.example.json",
+        "run-manifest": ROOT / "examples/run-manifest.example.json",
+        "eval-task": ROOT / "examples/eval-task.example.json",
+        "replay-diff": ROOT / "examples/replay-diff.example.json",
     }
     loaded_examples = {}
     for name, path in examples.items():
@@ -159,6 +165,17 @@ def main() -> int:
             check(instance, schemas[name], f"example {name}")
         except (OSError, json.JSONDecodeError) as exc:
             fail(f"example {name}: cannot load: {exc}")
+
+    task_files = sorted((ROOT / "eval/tasks").glob("*.jsonl"))
+    for path in task_files:
+        try:
+            records = load_jsonl(path)
+        except SchemaError as exc:
+            fail(f"eval tasks {path.name}: {exc}")
+            continue
+        ok(f"eval tasks {path.name}: {len(records)} task(s)")
+        for line_no, task in records:
+            check(task, schemas["eval-task"], f"eval task {path.name}:{line_no}")
 
     # ---- seed method cards ----------------------------------------------
     print("\n[4/6] seed method cards")

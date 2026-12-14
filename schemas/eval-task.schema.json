@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intentcompiler.local/schemas/eval-task.schema.json",
+  "title": "Evaluation Task v0.2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_id",
+    "split",
+    "raw_intent",
+    "expected_intent_type",
+    "expected_methods_top3",
+    "labeler",
+    "labeled_at"
+  ],
+  "properties": {
+    "task_id": { "type": "string", "pattern": "^task_[a-z0-9_]+$" },
+    "split": { "enum": ["dev", "test", "holdout"] },
+    "raw_intent": { "type": "string", "minLength": 1 },
+    "expected_intent_type": {
+      "enum": [
+        "retrieve",
+        "verify",
+        "summarize",
+        "write",
+        "analyze_code",
+        "organize",
+        "compare",
+        "monitor",
+        "clarify"
+      ]
+    },
+    "expected_methods_top3": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "pattern": "^m_[a-z0-9_]+$" }
+    },
+    "acceptable_sources": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "must_include_claims": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "must_not_claim": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "reference_answer": { "type": "string" },
+    "notes": { "type": "string" },
+    "labeler": { "type": "string", "minLength": 1 },
+    "labeled_at": { "type": "string", "format": "date" }
+  }
+}
