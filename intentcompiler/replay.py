@@ -116,6 +116,17 @@ def replay_run_id(original: str, mode: str) -> str:
     return f"run_{original.removeprefix('run_')}_{mode}"
 
 
+def replay_dir_for(bundle: RunBundle, out: Path | None) -> Path:
+    """Resolve the replay output dir and refuse to wipe the source run."""
+    target = (Path(out) if out is not None else bundle.run_dir / "replay").resolve()
+    source = bundle.run_dir.resolve()
+    if target == source or source.is_relative_to(target):
+        raise ReplayError(
+            f"回放输出目录 {target} 不能是原运行目录或其祖先目录"
+        )
+    return target
+
+
 def _write_json(path: Path, value) -> None:
     path.write_text(
         json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -145,7 +156,7 @@ def _emit_replay(
     extra_evidence: dict | None = None,
     cache_stats: dict | None = None,
 ) -> dict:
-    replay_dir = Path(out) if out is not None else bundle.run_dir / "replay"
+    replay_dir = replay_dir_for(bundle, out)
     store = RunStore.open(replay_dir, reset=True)
 
     intent = extra_intent or bundle.intent
@@ -309,7 +320,7 @@ def replay_full(
     from .pipeline.verify import RunOptions, VerifyPipeline
     from .routing import load_methods
 
-    replay_dir = Path(out) if out is not None else bundle.run_dir / "replay"
+    replay_dir = replay_dir_for(bundle, out)
     store = RunStore.open(replay_dir, reset=True)
 
     model_entry = next(

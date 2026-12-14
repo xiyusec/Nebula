@@ -143,7 +143,7 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 33 项，离线，不需要 Ollama/Tavily
+python3 -m unittest discover -s tests -v   # 34 项，离线，不需要 Ollama/Tavily
 python3 scripts/validate.py                # 54 项：契约、示例、评测任务、30 张卡、交叉引用
 ```
 
@@ -201,6 +201,8 @@ python3 -m intentcompiler replay runs/<a> --diff runs/<b>
 python3 -m intentcompiler eval run eval/tasks/dev.jsonl --provider mock
 python3 -m intentcompiler eval report evals/<eval_id>
 ```
+
+> `replay offline` 完全不需要模型和网络；`replay verify/full` 与 `eval` 仍需要 Ollama。`--provider mock` 只替代搜索/抓取。
 
 `run` 新增 `--cache record|replay|live|auto`、`--seed` 与调试用 `--no-manifest`。旧 v0.1 运行目录没有 `run.json`，`replay` 会明确报错。
 

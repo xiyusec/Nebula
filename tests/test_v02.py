@@ -181,6 +181,16 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(full["conclusion"]["status"], "partial")
             self.assertTrue(full["manifest"]["replay"]["offline_capable"])
 
+    def test_replay_refuses_to_overwrite_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_pipeline(tmp)
+            bundle = load_run(result.run_dir)
+            with self.assertRaises(ReplayError):
+                replay_offline(bundle, out=result.run_dir)
+            self.assertTrue((result.run_dir / "conclusion.json").exists())
+            with self.assertRaises(ReplayError):
+                replay_offline(bundle, out=result.run_dir.parent)
+
     def test_blocked_run_replays_offline(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = run_pipeline(tmp, EmptyProvider(ROOT / "fixtures/mock"))
