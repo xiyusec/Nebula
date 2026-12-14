@@ -202,7 +202,7 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --provider mock
 python3 -m intentcompiler eval report evals/<eval_id>
 
 # 额外跑 verify 回放，计算状态一致率与置信度差（每条任务多一次模型调用）
-python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
+python3 -m intentcompiler eval run eval/tasks/dev.jsonl --provider mock --replay-mode verify
 ```
 
 > `replay offline` 完全不需要模型和网络；`replay verify/full` 与 `eval` 仍需要 Ollama。`--provider mock` 只替代搜索/抓取。
