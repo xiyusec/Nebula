@@ -414,7 +414,7 @@ def cmd_eval(args) -> int:
         return 1
 
     metrics_path = summary["runs_dir"] / "metrics.json"
-    if args.json:
+    if getattr(args, "json", False):
         print(metrics_path)
     else:
         print(

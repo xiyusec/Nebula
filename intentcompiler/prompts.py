@@ -174,7 +174,7 @@ INTENT_SYSTEM = """你是 IntentCompiler 的规划脑。你的任务是把用户
    例：“睡眠不足会显著增加阿尔茨海默病风险” → verify。
 4. 实体只抽用户明确提到的；不确定能否解析时 resolved=false。实体类型：人物 person、文件 file、目录 directory、链接 url、主题/概念/疾病/研究议题 topic、时间 time、机构 organization、代码符号 code_symbol、其他 other。不要把主题标成 directory。
 5. success_criteria 写可验收的条件，不写空话。
-6. 只有当歧义会改变路由、授权或验收时才追问；最多 3 个问题，blocking 表示不回答就不能继续。
+6. 只有当歧义会改变路由、授权或验收时才追问；最多 3 个问题，blocking 表示不回答就不能继续。核验类（verify）中，缺少数值、地区、时间范围或具体型号通常不构成 blocking：先按主张的常见含义核验，并把假设写进 success_criteria，不要因为细节不全就停下来追问。
 7. candidate_methods 只能从“可用方法”清单中选择，最多 3 个，按相关性给 0-1 分；不确定就少选或留空。
 8. 只输出 JSON，不要 Markdown，不要解释。"""
 
@@ -187,16 +187,16 @@ QUERY_SYSTEM = """你是检索词编译器。把待核验目标转成 1-3 条适
 只输出 JSON。"""
 
 VERIFY_SYSTEM = """你是 IntentCompiler 的核验器。你只能使用 <evidence> 中给出的证据，不得使用外部知识。
-任务：把待核验主张拆成 2-6 条原子陈述，逐条判定：
-- supported：至少一条证据直接支持该陈述。
-- conflicting：证据之间，或证据与主张之间存在实质冲突。
-- unsupported：证据不足，无法判断。
+任务：判断待核验主张是否成立。
 硬规则：
-1. supported 或 conflicting 的每一条都必须给出 evidence_refs，格式如 ev_1；引用必须真实存在于证据清单。
-2. 没有可用证据时必须标 unsupported，并在 gap_reason 中说明缺什么。
-3. 区分“相关”与“因果”：观察性证据不能写成因果结论。
-4. 结论只总结证据能支持的内容；不确定就说不确定。
-5. 只输出 JSON，不要 Markdown，不要解释。"""
+1. 默认只输出 1 条陈述，即待核验主张本身；只有主张里存在明确的并列、条件或分句结构时，才拆成多条。禁止把证据里的其他主题写成新陈述。
+2. 每条陈述必须能追溯到待核验主张；证据与主张无关时，只输出一条 unsupported。
+3. supported 或 conflicting 的每一条都必须给出 evidence_refs，格式如 ev_1；引用必须真实存在于证据清单。
+4. 没有可用证据时必须标 unsupported，并在 gap_reason 中说明缺什么。
+5. unsupported 的 confidence 不超过 0.3；confidence 表示证据强度，不是主张为真的主观概率。
+6. 观察性证据只能支持“相关”，不能支持“因果”。主张使用“导致 / 会显著增加 / 一定 / 必然”等因果或绝对措辞时，除非证据来自干预试验或机制研究，否则标 conflicting 或 unsupported，禁止标 supported。
+7. 结论只总结证据能支持的内容；不确定就说不确定。
+8. 只输出 JSON，不要 Markdown，不要解释。"""
 
 
 def method_lines(methods: list[dict]) -> str:

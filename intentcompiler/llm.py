@@ -66,15 +66,35 @@ class OllamaClient:
         last_error = ""
         last_raw = ""
         prompt = user
+        use_schema = True
         for attempt in range(retries + 1):
-            content, data = self._chat(system, prompt, schema)
+            content, data = self._chat(
+                system, prompt, schema, use_schema=use_schema
+            )
             last_raw = content
             self.last_raw = content
             self.last_meta = {
                 "prompt": data.get("prompt_eval_count"),
                 "completion": data.get("eval_count"),
+                "format": "schema" if use_schema else "json",
             }
             obj = _extract_json(content)
+            if obj is None and use_schema:
+                # Some runners loop on schema-constrained decoding until
+                # num_predict and return truncated JSON. Retry with plain
+                # JSON mode before spending another repair attempt.
+                use_schema = False
+                content, data = self._chat(
+                    system, prompt, schema, use_schema=False
+                )
+                last_raw = content
+                self.last_raw = content
+                self.last_meta = {
+                    "prompt": data.get("prompt_eval_count"),
+                    "completion": data.get("eval_count"),
+                    "format": "json",
+                }
+                obj = _extract_json(content)
             if obj is None:
                 last_error = "输出不是合法 JSON"
             elif validate is not None:
@@ -90,7 +110,9 @@ class OllamaClient:
                 prompt = (
                     f"{user}\n\n"
                     f"上一次输出未通过校验：{last_error}\n"
-                    "请只输出符合给定 JSON Schema 的对象，不要 Markdown，不要解释。"
+                    "请只输出符合以下 JSON Schema 的对象，不要 Markdown，不要解释；"
+                    "required 中的字段一个都不能少：\n"
+                    + json.dumps(schema, ensure_ascii=False)
                 )
 
         raise LLMError(f"模型连续 {retries + 1} 次未产出合法结果：{last_error}")
@@ -124,7 +146,9 @@ class OllamaClient:
             raise LLMError(f"无法连接 Ollama {self.host}: {exc}") from exc
 
     # -- internals ---------------------------------------------------------
-    def _chat(self, system: str, user: str, schema: dict) -> tuple[str, dict]:
+    def _chat(
+        self, system: str, user: str, schema: dict, *, use_schema: bool = True
+    ) -> tuple[str, dict]:
         payload = {
             "model": self.model,
             "messages": [
@@ -132,7 +156,7 @@ class OllamaClient:
                 {"role": "user", "content": user},
             ],
             "stream": False,
-            "format": schema,
+            "format": schema if use_schema else "json",
             "options": {
                 "temperature": self.temperature,
                 "num_ctx": self.num_ctx,

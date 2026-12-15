@@ -178,6 +178,8 @@ def assemble_conclusion(
     overall = _clamp(float(draft.get("overall_confidence", 0.5)))
     if any(claim["status"] == "unsupported" for claim in claims):
         overall = min(overall, 0.6)
+    if all(claim["status"] == "unsupported" for claim in claims):
+        overall = min(overall, 0.3)
     basis = str(draft.get("confidence_basis") or "").strip()[:500]
     if not basis:
         basis = "基于证据数量、来源可信度与一致性；未做统计校准"

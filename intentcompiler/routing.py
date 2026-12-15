@@ -10,6 +10,11 @@ from .config import ROOT
 
 ROUTABLE_STATUSES = {"trial", "active"}
 
+# v0.1 只实现了核验链路；verify 意图必须有确定性的主方法兜底，
+# 不能因为模型候选漏选而落到通用检索方法。
+INTENT_PRIMARY_METHOD = {"verify": "m_claim_verify"}
+PRIMARY_METHOD_BOOST = 0.5
+
 DOMAIN_AFFINITY: dict[str, dict[str, float]] = {
     "retrieve": {"web": 0.35, "search": 0.35, "local_files": 0.3},
     "verify": {"verification": 0.55, "web": 0.3, "search": 0.3},
@@ -101,6 +106,11 @@ def route(intent: dict, methods: list[dict], top_k: int = 3) -> list[RouteCandid
 
         if method.get("status") == "trial":
             score += 0.02
+
+        primary = INTENT_PRIMARY_METHOD.get(intent_type)
+        if primary and method["method_id"] == primary:
+            score += PRIMARY_METHOD_BOOST
+            reasons.append("意图主方法")
 
         if score > 0:
             scored.append(RouteCandidate(method, round(score, 4), reasons))

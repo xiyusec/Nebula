@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_pipeline import EmptyProvider, FakeLLM
 
@@ -145,6 +146,113 @@ class RunArtifactTest(unittest.TestCase):
             self.assertFalse((result.run_dir / "run.json").exists())
             with self.assertRaises(ReplayError):
                 load_run(result.run_dir)
+
+
+class ConclusionCalibrationTest(unittest.TestCase):
+    def test_all_unsupported_caps_overall_confidence(self):
+        from intentcompiler.conclusion import assemble_conclusion
+
+        intent = {"intent_id": "int_test", "raw_intent": "x"}
+        evidence = [{"evidence_id": "ev_1", "trust": "high", "ttl_s": 3600}]
+        pack = {"evidence_pack_id": "ep_test", "coverage": {"missing": []}}
+        draft = {
+            "conclusion": "证据不足。",
+            "claims": [
+                {
+                    "text": "x",
+                    "status": "unsupported",
+                    "confidence": 0.1,
+                    "evidence_refs": [],
+                    "gap_reason": "无相关证据",
+                }
+            ],
+            "overall_confidence": 0.8,
+            "confidence_basis": "测试",
+            "gaps": [],
+        }
+        conclusion = assemble_conclusion(
+            intent,
+            draft,
+            evidence,
+            pack,
+            model_name="fake-model",
+            redactions_applied=False,
+            method_cards=[],
+            run_id="run_test",
+        )
+        self.assertEqual(conclusion["confidence"]["overall"], 0.3)
+
+
+class OllamaFallbackTest(unittest.TestCase):
+    def test_truncated_schema_output_retries_in_json_mode(self):
+        from intentcompiler.llm import OllamaClient
+
+        client = OllamaClient("http://127.0.0.1:11434", "fake-model")
+        payloads = []
+
+        def fake_post(payload):
+            payloads.append(payload)
+            if len(payloads) == 1:
+                return {
+                    "message": {"content": '{"a": 1'},
+                    "done_reason": "length",
+                    "prompt_eval_count": 10,
+                    "eval_count": 2048,
+                }
+            return {
+                "message": {"content": '{"a": 1}'},
+                "done_reason": "stop",
+                "prompt_eval_count": 10,
+                "eval_count": 8,
+            }
+
+        schema = {
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"],
+        }
+        with mock.patch.object(client, "_post", side_effect=fake_post):
+            result = client.json_call(
+                system="s", user="u", schema=schema, call_name="test"
+            )
+        self.assertEqual(result, {"a": 1})
+        self.assertEqual(payloads[0]["format"], schema)
+        self.assertEqual(payloads[1]["format"], "json")
+        self.assertEqual(client.last_meta["format"], "json")
+
+    def test_repair_prompt_includes_schema_required_fields(self):
+        from intentcompiler.llm import OllamaClient
+
+        client = OllamaClient("http://127.0.0.1:11434", "fake-model")
+        payloads = []
+
+        def fake_post(payload):
+            payloads.append(payload)
+            content = '{"a": 1}' if len(payloads) == 1 else '{"a": 1, "b": 2}'
+            return {
+                "message": {"content": content},
+                "done_reason": "stop",
+                "prompt_eval_count": 10,
+                "eval_count": 8,
+            }
+
+        def validate(obj):
+            if "b" not in obj:
+                raise ValueError("missing required property 'b'")
+
+        schema = {
+            "type": "object",
+            "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+            "required": ["a", "b"],
+        }
+        with mock.patch.object(client, "_post", side_effect=fake_post):
+            result = client.json_call(
+                system="s", user="u", schema=schema, validate=validate
+            )
+        self.assertEqual(result, {"a": 1, "b": 2})
+        repair = payloads[1]["messages"][-1]["content"]
+        self.assertIn('"required"', repair)
+        self.assertIn('"b"', repair)
 
 
 class ReplayTest(unittest.TestCase):
@@ -363,6 +471,17 @@ class EvalFailureClassTest(unittest.TestCase):
             ],
         )
 
+    def test_clarification_is_not_routing_or_citation_failure(self):
+        kinds = classify_failures(
+            self._record(
+                status="needs_clarification",
+                routing_hit=False,
+                conclusion_status=None,
+                citation_coverage=0.0,
+            )
+        )
+        self.assertEqual(kinds, ["clarification_blocked"])
+
     def test_blocked_reasons_are_split(self):
         kinds = classify_failures(
             self._record(
@@ -450,6 +569,53 @@ class EvalRunTest(unittest.TestCase):
             report = render_report(tmp_path / "eval")
             self.assertIn("# Eval Report", report)
             self.assertIn("离线回放通过率", report)
+
+    def test_eval_run_cli_accepts_provider_flag(self):
+        from intentcompiler import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            task = {
+                "task_id": "task_001",
+                "split": "dev",
+                "raw_intent": "核实睡眠不足是否会显著增加阿尔茨海默病风险",
+                "expected_intent_type": "verify",
+                "expected_methods_top3": ["m_claim_verify"],
+                "labeler": "tester",
+                "labeled_at": "2026-12-14",
+            }
+            tasks_file = tmp_path / "tasks.jsonl"
+            tasks_file.write_text(json.dumps(task, ensure_ascii=False) + "\n", "utf-8")
+            eval_dir = tmp_path / "eval"
+            eval_dir.mkdir()
+            summary = {
+                "runs_dir": eval_dir,
+                "completed": 1,
+                "total": 1,
+                "errors": 0,
+                "metrics": {},
+            }
+            with (
+                mock.patch("intentcompiler.eval.run_tasks", return_value=summary),
+                mock.patch("intentcompiler.cli._llm", return_value=FakeLLM()),
+                mock.patch(
+                    "intentcompiler.cli.make_provider",
+                    return_value=MockProvider(ROOT / "fixtures/mock"),
+                ),
+            ):
+                code = cli.main(
+                    [
+                        "eval",
+                        "run",
+                        str(tasks_file),
+                        "--provider",
+                        "mock",
+                        "--runs-dir",
+                        str(eval_dir),
+                        "--yes",
+                    ]
+                )
+            self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":

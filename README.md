@@ -143,7 +143,7 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 39 项，离线，不需要 Ollama/Tavily
+python3 -m unittest discover -s tests -v   # 45 项，离线，不需要 Ollama/Tavily
 python3 scripts/validate.py                # 54 项：契约、示例、评测任务、30 张卡、交叉引用
 ```
 
@@ -209,7 +209,23 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --provider mock --replay
 
 `run` 新增 `--cache record|replay|live|auto`、`--seed` 与调试用 `--no-manifest`。旧 v0.1 运行目录没有 `run.json`，`replay` 会明确报错。
 
-评测指标包括意图类型准确率、路由 top-3 命中率、引用覆盖率、决策充分率、blocked/partial 率、成本与延迟分位、低可信降权率、离线回放通过率；`--replay-mode verify` 另外给出 verify 状态一致率与置信度差均值，报告按失败类型分组。`eval/tasks/dev.jsonl` 已放 20 条脱敏 dev 任务；真实模型基线仍需在具备 Ollama 与 Tavily 的环境中跑出。
+评测指标包括意图类型准确率、路由 top-3 命中率、引用覆盖率、决策充分率、blocked/partial 率、成本与延迟分位、低可信降权率、离线回放通过率；`--replay-mode verify` 另外给出 verify 状态一致率与置信度差均值，报告按失败类型分组。`eval/tasks/dev.jsonl` 已放 20 条脱敏 dev 任务。
+
+2026-12-15 首轮基线（Ollama `qwen3.5:4b` + 20 条 dev 任务 + `--replay-mode verify`，`--provider mock` 只替代搜索/抓取）：
+
+| 指标 | 结果 | 目标 |
+| --- | --- | --- |
+| 意图类型准确率 | 100.0% | ≥ 85% |
+| 路由 top-3 命中率 | 100.0% | ≥ 80% |
+| 引用覆盖率 | 100.0% | 100% |
+| 决策充分率 | 100.0% | ≥ 70% |
+| partial 率 | 100.0% | 基线 |
+| P50 / P95 延迟 | 8.882s / 37.716s | 基线 |
+| 离线回放通过率 | 100.0% | ≥ 95% |
+| verify 状态一致率 | 100.0% | ≥ 90% |
+| verify 置信度差均值 | 0.000 | ≤ 0.05 |
+
+`mock` 检索固定为睡眠/阿尔茨海默病样例，非相关任务会得到“证据无关”的 `partial` 结论，因此 `partial=100%` 不代表真实检索质量；该轮验证的是意图、路由、核验、回放与评测链路。完整环境基线需设置 `TAVILY_API_KEY` 后去掉 `--provider mock` 重跑，详见 [`docs/v0.2-design.md`](docs/v0.2-design.md) §11。
 
 其他候选方向（通用 `MethodRunner`、FTS5 + 向量检索、`m_draft` / `m_citation` 写作链）留到 v0.3+。
 

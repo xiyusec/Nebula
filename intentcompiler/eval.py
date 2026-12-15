@@ -119,7 +119,10 @@ def classify_failures(record: dict) -> list[str]:
         and record["intent_type"] != record.get("expected_intent_type")
     ):
         kinds.append("intent_type_mismatch")
-    if not record.get("routing_hit"):
+    run_status = record.get("status")
+    if run_status == "needs_clarification":
+        kinds.append("clarification_blocked")
+    if not record.get("routing_hit") and run_status != "needs_clarification":
         kinds.append("routing_miss")
     status = record.get("conclusion_status")
     if status == "blocked":
@@ -131,7 +134,9 @@ def classify_failures(record: dict) -> list[str]:
             kinds.append("fetch_failed")
     elif status == "partial":
         kinds.append("partial")
-    if float(record.get("citation_coverage") or 0.0) < 1.0:
+    if record.get("conclusion_status") and (
+        float(record.get("citation_coverage") or 0.0) < 1.0
+    ):
         kinds.append("citation_gap")
     if record.get("low_trust_downgrade"):
         kinds.append("low_trust_downgrade")

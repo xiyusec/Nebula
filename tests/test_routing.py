@@ -25,6 +25,12 @@ class RoutingTest(unittest.TestCase):
         self.assertTrue(routes)
         self.assertEqual(routes[0].method_id, "m_claim_verify")
 
+    def test_claim_verify_is_first_without_model_candidate(self):
+        intent = make_intent()
+        intent["candidate_methods"] = []
+        routes = route(intent, load_methods(ROOT / "methods/seed"))
+        self.assertEqual(routes[0].method_id, "m_claim_verify")
+
     def test_candidates_are_not_routable(self):
         routes = route(make_intent(), load_methods(ROOT / "methods/seed"))
         for item in routes:
