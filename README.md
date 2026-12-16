@@ -125,7 +125,7 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ├── capabilities/registry.json # 30 个能力
 ├── fixtures/mock/             # 离线搜索/抓取样例
 ├── examples/                  # 意图→证据→结论、清单、评测任务、diff 示例
-├── eval/tasks/                # 冻结的 dev20 + 草稿 holdout12 + strata.json
+├── eval/tasks/                # 冻结的 dev20 + owner 已确认 holdout12 + strata.json
 ├── eval/annotations/          # C2 抽样清单（owner 标注后提交标注 JSONL）
 ├── reports/eval-summaries/    # 脱敏入库评测摘要（raw/evals 不入库）
 ├── .github/workflows/ci.yml   # 最小 CI：make test + make validate
@@ -276,14 +276,14 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 完整设计与验收记录见 [`docs/v0.3-m1.md`](docs/v0.3-m1.md)。要点：
 
 - **真实基线**（dev20，`evals/20261216T132801Z/`）：20/20 完成、0 error；**ok-only 75.0%（15/20）**（基线 15.0%，目标 ≥40%）；partial 25.0%（5/20 均为 evidence_insufficient）；verdict supported=4/refuted=11/insufficient=5；credits 120（6.0/任务）、成本 $0.0132/任务、P50/P95=41.812s/61.021s；verify 一致率 95.0%/置信度差 0.042；offline replay 20/20；C6 诊断 flagged tasks=`task_007`、`task_015`（只诊断）。
-- **holdout guardrail**（`evals/20261216T134615Z/`，D4 非阻断）：12/12 完成、0 error；ok-only 91.7%（11/12），与 dev 差距 16.7pp ≤20pp；标签为草稿、待 owner 确认。
-- **C2 抽检**：`eval sample <eval_dir> --n 10 --seed 42 --out <sheet.jsonl>` 生成分层+强制纳入 C6 flagged 任务的工作表；`eval report <eval_dir> --annotations <file>` 回写 `semantic_support_rate` 等指标；**未获 owner/测试工程师标注前保持“未测（需人工抽检）”**。本次 dev 抽样清单：`eval/annotations/20261216T132801Z.sample-manifest.json`（10 条任务、25 引用对；forced task_015/task_007）。
+- **holdout guardrail**（`evals/20261216T134615Z/`，D4 非阻断）：12/12 完成、0 error；ok-only 91.7%（11/12），与 dev 差距 16.7pp ≤20pp；12 条标签已由 owner 按草稿标签确认写回（2026-12-16，`labeler="xy"`）；5 条草稿 stratum 与实际 verdict 不一致（h01/h02/h07/h10/h12）按 owner 决定保留并列为非阻断说明（不重跑、不改指标）。
+- **C2 抽检**：`eval sample <eval_dir> --n 10 --seed 42 --out <sheet.jsonl>` 生成分层+强制纳入 C6 flagged 任务的工作表；`eval report <eval_dir> --annotations <file>` 回写 `semantic_support_rate` 等指标；**未获 owner 主标注前保持“未测（需人工抽检）”**。测试工程师盲复核已完成（结果在团队目录，不入库、不计主指标）；owner 主标注待回传。本次 dev 抽样清单：`eval/annotations/20261216T132801Z.sample-manifest.json`（10 条任务、25 引用对；forced task_015/task_007）。
 - **摘要入库**：`eval summary <eval_dir> [--annotations ...] --out reports/eval-summaries/<eval_id>.json`；dev/holdout 两份摘要已入库并通过 `validate.py` 校验（脱敏，无 raw/URL/Key/绝对路径；`metrics.retention` 含清理统计且 warnings 中的本机路径已脱敏）。
 - **标注数据边界（ADR-022）**：`semantic-annotation` Schema 严格收窄为 ID/元数据 + `label`/`note`（≤500 短备注）/`labeler`/`labeled_at`/`role`，不含主张全文/URL/证据摘录；证据上下文只保留在本地 `evals/` 工作表和团队可读 Markdown 工作簿中，不入库。`validate.py` 对 `eval/annotations/*.jsonl` 与摘要执行密钥/本机绝对路径/URL/上下文域/超长行扫描并拒绝。
 - **保留期清理**：`IC_RAW_RETENTION_DAYS=14`（0 关闭），`run`/`eval run` 抓取前自动清过期 `raw/*.txt`；`python3 -m intentcompiler cleanup [--root ...] [--include-cache] [--apply] [--json]` 默认 dry-run；不删核心产物；清 raw 后 `replay offline` 仍可用。
 - **延迟预算（D2 owner 覆盖）**：软 90s / 硬 120s；verify 解码上限 768（其余 2048）；超软预算停止新增 search/extract，核验前剩余 <20s 输出结构化降级卡（不再变成 error）；`verify_user.as_of` 日期化以稳定 replay prompt_hash。
 - **CI**：`.github/workflows/ci.yml` 在 push/PR 运行 `make test` + `make validate`（Python 3.12，无 secrets/网络模型）；`make ci` 可本地复现。
-- **测试/校验**：`make test` 125 tests OK；`make validate` 68 checks / 0 errors。
+- **测试/校验**：`make test` 126 tests OK；`make validate` 68 checks / 0 errors。
 
 ### M1 新增/变更命令速查
 
