@@ -35,6 +35,8 @@
     "claim_text": { "type": "string", "maxLength": 1000 },
     "evidence_uri": { "type": "string", "maxLength": 500 },
     "evidence_trust": { "enum": ["high", "medium", "low"] },
-    "excerpt_hint": { "type": "string", "maxLength": 200 }
+    "excerpt_hint": { "type": "string", "maxLength": 200 },
+    "evidence_title": { "type": "string", "maxLength": 300 },
+    "evidence_excerpt": { "type": "string", "maxLength": 2000 }
   }
 }

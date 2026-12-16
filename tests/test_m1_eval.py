@@ -711,6 +711,33 @@ class AnnotationsM1Test(unittest.TestCase):
         metrics = compute_semantic_metrics(primary_rows + review_rows)
         self.assertEqual(metrics["semantic_support_agreement"], 0.5)
 
+    def test_annotations_allow_readonly_evidence_context_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eval_dir = _make_eval_dir(Path(tmp), _six_plus_ten_plus_one_specs())
+            path = eval_dir.parent / "context-annotations.jsonl"
+            row = {
+                "schema_version": "0.3.0",
+                "eval_id": eval_dir.name,
+                "task_id": "task_supported_0",
+                "claim_id": "c1",
+                "evidence_ref": "ev_1",
+                "claim_status": "supported",
+                "label": "support",
+                "note": "context fields allowed",
+                "labeler": "owner",
+                "labeled_at": "2026-12-18",
+                "role": "primary",
+                "claim_text": "待核验主张",
+                "evidence_uri": "https://example.org/task_supported_0/ev_1",
+                "evidence_trust": "medium",
+                "excerpt_hint": "raw/ev_1.txt",
+                "evidence_title": "evidence ev_1",
+                "evidence_excerpt": "可读证据摘录",
+            }
+            path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            rows = load_annotations([path], eval_dir)
+            self.assertEqual(rows[0]["evidence_excerpt"], "可读证据摘录")
+
     def test_report_with_annotations_rewrites_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             eval_dir = _make_eval_dir(Path(tmp), _six_plus_ten_plus_one_specs())
