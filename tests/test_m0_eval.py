@@ -271,6 +271,81 @@ class PartialClassificationTest(unittest.TestCase):
         self.assertIn("导致 / 会显著增加 / 一定 / 必然", VERIFY_SYSTEM)
         self.assertIn("禁止标 supported", VERIFY_SYSTEM)
 
+    def test_task_001_class_causal_claim_not_supported(self):
+        tasks = {task["task_id"]: task for task in load_tasks(ROOT / "eval/tasks/dev.jsonl")}
+        task = tasks["task_001"]
+        self.assertEqual(task["expected_intent_type"], "verify")
+        self.assertIn("证据不足以证明睡眠不足直接导致阿尔茨海默病", task["must_include_claims"])
+        self.assertIn("睡眠不足已被证明直接导致阿尔茨海默病", task["must_not_claim"])
+
+        class CausalWordingLLM(FakeLLM):
+            def json_call(
+                self,
+                *,
+                system,
+                user,
+                schema,
+                validate=None,
+                retries=0,
+                **kwargs,
+            ):
+                obj = super().json_call(
+                    system=system,
+                    user=user,
+                    schema=schema,
+                    validate=validate,
+                    retries=retries,
+                    **kwargs,
+                )
+                if "overall_confidence" in schema.get("properties", {}):
+                    obj = {
+                        **obj,
+                        "conclusion": "观察性证据支持相关性，但不足以支持因果结论。",
+                        "claims": [
+                            {
+                                "text": "观察性研究提示睡眠障碍与痴呆风险升高相关",
+                                "status": "supported",
+                                "confidence": 0.75,
+                                "evidence_refs": ["ev_1"],
+                            },
+                            {
+                                "text": "睡眠不足会显著增加阿尔茨海默病风险",
+                                "status": "conflicting",
+                                "confidence": 0.7,
+                                "evidence_refs": ["ev_1", "ev_2"],
+                            },
+                        ],
+                        "overall_confidence": 0.7,
+                        "confidence_basis": "观察性证据只支持相关，不支持因果。",
+                        "gaps": [],
+                    }
+                return obj
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Config(model="fake-model", runs_dir=Path(tmp) / "runs")
+            pipeline = VerifyPipeline(
+                CausalWordingLLM(),
+                MockProvider(ROOT / "fixtures/mock"),
+                config=config,
+                methods=load_methods(),
+            )
+            result = pipeline.run(
+                task["raw_intent"],
+                RunOptions(max_cloud_calls=6, max_sources=4),
+            )
+            self.assertEqual(result.status, "partial")
+            causal_claims = [
+                claim
+                for claim in result.conclusion["claims"]
+                if "显著增加" in claim["text"]
+            ]
+            self.assertTrue(causal_claims)
+            for claim in causal_claims:
+                self.assertIn(claim["status"], {"conflicting", "unsupported"})
+                self.assertNotEqual(claim["status"], "supported")
+            Validator(self.schema).validate(result.conclusion)
+            self.assertTrue(result.conclusion["partial_categories"])
+
 
 class EvalMetricsM0Test(unittest.TestCase):
     def test_twenty_mock_tasks_partial_and_ok_only_zero(self):
