@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from .canonical import canonical_hash, file_hash, text_hash
+from .conclusion import DECISION_RULE_VERSION
 from .config import ROOT, Config
 from .prompts import (
     INTENT_DECODE_SCHEMA,
@@ -163,6 +164,7 @@ def build_manifest(
 
     manifest = {
         "schema_version": SCHEMA_VERSION,
+        "decision_rule_version": DECISION_RULE_VERSION,
         "run_id": run_id,
         "intent_id": intent_id,
         "created_at": created_at,
@@ -253,7 +255,10 @@ class ModelRecorder:
         raw: str | None = None,
         latency_ms: int = 0,
         token_counts: dict | None = None,
+        request_overrides: dict | None = None,
     ) -> None:
+        request = dict(self.request_options)
+        request.update(request_overrides or {})
         self.records.append(
             {
                 "schema_version": SCHEMA_VERSION,
@@ -262,7 +267,7 @@ class ModelRecorder:
                 "model_digest": self.model_digest,
                 "prompt_hash": canonical_hash({"system": system, "user": user}),
                 "decode_schema_hash": canonical_hash(schema),
-                "request": dict(self.request_options),
+                "request": request,
                 "raw": raw,
                 "parsed": parsed,
                 "latency_ms": max(0, int(latency_ms)),

@@ -14,7 +14,12 @@ from typing import Callable
 from urllib.parse import urlparse
 
 from ..cache import CacheMissError, CachedProvider, ProviderCache
-from ..conclusion import assemble_conclusion, blocked_conclusion, render_report
+from ..conclusion import (
+    assemble_conclusion,
+    blocked_conclusion,
+    degraded_conclusion,
+    render_report,
+)
 from ..config import ROOT, Config
 from ..llm import LLMError, OllamaClient
 from ..manifest import (
@@ -36,6 +41,7 @@ from ..prompts import (
     verify_user,
 )
 from ..providers import Page, ProviderError, SearchResult
+from ..retention import auto_purge, cleanup_roots
 from ..routing import RouteCandidate, load_methods, route
 from ..schema import SchemaError, Validator
 from ..storage import RunStore, utc_now
@@ -102,7 +108,8 @@ class RunOptions:
     local_only: bool = False
     max_cloud_calls: int = 6
     max_cost_usd: float = 0.05
-    max_latency_s: int = 600
+    soft_latency_s: int = 90
+    max_latency_s: int = 120
     max_sources: int = 4
     approve: Callable[[dict], bool] | None = None
     cache_mode: str = "record"
@@ -118,6 +125,7 @@ class PipelineResult:
     evidence: dict | None
     run_dir: Path
     questions: list[str] = field(default_factory=list)
+    retention: dict | None = None
 
 
 class ToolRecorder:
@@ -282,8 +290,13 @@ class VerifyPipeline:
         if not raw_intent.strip():
             raise PipelineError("意图不能为空")
 
+        self.last_retention = auto_purge(
+            cleanup_roots([self.config.runs_dir], ROOT),
+            self.config.raw_retention_days,
+        )
         started = time.monotonic()
         deadline = started + options.max_latency_s
+        soft_deadline = started + options.soft_latency_s
 
         digest = None
         if hasattr(self.llm, "model_digest"):
@@ -306,15 +319,18 @@ class VerifyPipeline:
 
         intent, type_correction = self._compile_intent(raw_intent, options)
         store = RunStore(self.config.runs_dir, intent["intent_id"])
-        return self._execute(
+        result = self._execute(
             intent,
             options,
             store,
             deadline,
             recorder,
             started,
+            soft_deadline=soft_deadline,
             type_correction=type_correction,
         )
+        result.retention = self.last_retention
+        return result
 
     def _execute(
         self,
@@ -325,11 +341,14 @@ class VerifyPipeline:
         recorder: ModelRecorder,
         started: float,
         *,
+        soft_deadline: float | None = None,
         type_correction: str | None = None,
         replay: dict | None = None,
         cache_root: Path | None = None,
         run_id: str | None = None,
     ) -> PipelineResult:
+        if soft_deadline is None:
+            soft_deadline = started + options.soft_latency_s
         store.write_json("intent.json", intent)
         store.trace(
             "intent",
@@ -415,7 +434,13 @@ class VerifyPipeline:
                 intent, claim, policy, options, store
             )
             results = self._search(
-                queries, policy, tools, store, deadline, provider
+                queries,
+                policy,
+                tools,
+                store,
+                deadline,
+                provider,
+                soft_deadline=soft_deadline,
             )
             evidence_items, evidence_pack = self._fetch_and_pack(
                 results,
@@ -426,30 +451,69 @@ class VerifyPipeline:
                 options,
                 deadline,
                 provider,
+                soft_deadline=soft_deadline,
             )
             store.write_json("evidence.json", evidence_pack)
 
+            remaining = deadline - time.monotonic()
+            hard_skip = remaining < 20 or time.monotonic() >= deadline
             if not evidence_items:
-                conclusion = self._blocked_conclusion(
-                    intent,
-                    evidence_pack,
-                    policy,
-                    store,
-                    run_id=effective_run_id,
-                    replay=replay,
-                )
+                if hard_skip:
+                    store.trace(
+                        "latency_budget_degraded",
+                        stage="blocked",
+                        remaining_s=round(remaining, 3),
+                    )
+                    conclusion = degraded_conclusion(
+                        intent,
+                        evidence_items,
+                        evidence_pack,
+                        model_name=self.config.model,
+                        redactions_applied=policy.redactions_applied,
+                        method_cards=self._audited_methods(include_claim=False),
+                        latency_budget_s=options.max_latency_s,
+                        run_id=effective_run_id,
+                        replay=replay,
+                    )
+                else:
+                    conclusion = self._blocked_conclusion(
+                        intent,
+                        evidence_pack,
+                        policy,
+                        store,
+                        run_id=effective_run_id,
+                        replay=replay,
+                    )
             else:
-                draft = self._verify(claim, evidence_items, deadline, store)
-                conclusion = self._assemble_conclusion(
-                    intent,
-                    draft,
-                    evidence_items,
-                    evidence_pack,
-                    policy,
-                    store,
-                    run_id=effective_run_id,
-                    replay=replay,
-                )
+                if hard_skip:
+                    store.trace(
+                        "latency_budget_degraded",
+                        stage="verify",
+                        remaining_s=round(remaining, 3),
+                    )
+                    conclusion = degraded_conclusion(
+                        intent,
+                        evidence_items,
+                        evidence_pack,
+                        model_name=self.config.model,
+                        redactions_applied=policy.redactions_applied,
+                        method_cards=self._audited_methods(),
+                        latency_budget_s=options.max_latency_s,
+                        run_id=effective_run_id,
+                        replay=replay,
+                    )
+                else:
+                    draft = self._verify(claim, evidence_items, deadline, store)
+                    conclusion = self._assemble_conclusion(
+                        intent,
+                        draft,
+                        evidence_items,
+                        evidence_pack,
+                        policy,
+                        store,
+                        run_id=effective_run_id,
+                        replay=replay,
+                    )
 
             self._validate(conclusion, "conclusion", "结论卡")
             store.write_json("conclusion.json", conclusion)
@@ -560,6 +624,8 @@ class VerifyPipeline:
             "max_calls": options.max_cloud_calls,
             "max_cost_usd": options.max_cost_usd,
             "max_sources": options.max_sources,
+            "soft_latency_s": int(options.soft_latency_s),
+            "max_latency_s": int(options.max_latency_s),
             "used_calls": policy.budget.calls if policy else 0,
             "used_cost_usd": round(policy.budget.cost_usd, 6) if policy else 0.0,
             "elapsed_s": round(time.monotonic() - started, 3),
@@ -620,6 +686,7 @@ class VerifyPipeline:
         result = self.llm.json_call(call_name=call_name, **kwargs)
         elapsed = int((time.monotonic() - started) * 1000)
         if self._recorder is not None:
+            max_tokens = kwargs.get("max_tokens")
             self._recorder.add(
                 call=call_name,
                 system=kwargs["system"],
@@ -629,6 +696,11 @@ class VerifyPipeline:
                 raw=getattr(self.llm, "last_raw", None),
                 latency_ms=elapsed,
                 token_counts=getattr(self.llm, "last_meta", None),
+                request_overrides=(
+                    {"num_predict": int(max_tokens)}
+                    if max_tokens is not None
+                    else None
+                ),
             )
         return result
 
@@ -788,11 +860,19 @@ class VerifyPipeline:
         store: RunStore,
         deadline: float,
         provider,
+        *,
+        soft_deadline: float | None = None,
     ) -> list[SearchResult]:
         results: list[SearchResult] = []
         seen: set[str] = set()
         for query in queries:
-            self._check_deadline(deadline)
+            now = time.monotonic()
+            if soft_deadline is not None and now >= soft_deadline:
+                store.trace("latency_soft_budget_stop", stage="search")
+                break
+            if now > deadline:
+                store.trace("latency_hard_budget_stop", stage="search")
+                break
             if policy.budget.remaining_calls < 1:
                 break
             safe_query = policy.sanitize(query)
@@ -885,6 +965,8 @@ class VerifyPipeline:
         options: RunOptions,
         deadline: float,
         provider,
+        *,
+        soft_deadline: float | None = None,
     ) -> tuple[list[dict], dict]:
         fetch_limit = min(options.max_sources, policy.budget.remaining_calls)
         selected = self._select_sources(results, fetch_limit) if fetch_limit else []
@@ -892,7 +974,13 @@ class VerifyPipeline:
         missing: list[str] = ["未检索到结果"] if not results else []
 
         for result in selected:
-            self._check_deadline(deadline)
+            now = time.monotonic()
+            if soft_deadline is not None and now >= soft_deadline:
+                store.trace("latency_soft_budget_stop", stage="fetch")
+                break
+            if now > deadline:
+                store.trace("latency_hard_budget_stop", stage="fetch")
+                break
             if policy.budget.remaining_calls < 1:
                 missing.append(result.url)
                 continue
@@ -1004,13 +1092,15 @@ class VerifyPipeline:
         store: RunStore,
     ) -> dict:
         self._check_deadline(deadline)
+        as_of = datetime.now(timezone.utc).date().isoformat()
         try:
             draft = self._json_call(
                 "verify",
                 system=VERIFY_SYSTEM,
-                user=verify_user(claim, evidence, as_of=utc_now()),
+                user=verify_user(claim, evidence, as_of=as_of),
                 schema=VERIFY_SCHEMA,
                 validate=lambda obj: Validator(VERIFY_SCHEMA).validate(obj),
+                max_tokens=self.config.verify_num_predict,
             )
         except LLMError as exc:
             raise PipelineError(f"核验失败：{exc}") from exc

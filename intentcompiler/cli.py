@@ -41,7 +41,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--local-only", action="store_true", help="禁止任何云端调用")
     run.add_argument("--max-cloud-calls", type=int, default=6)
     run.add_argument("--max-cost", type=float, default=0.05, help="美元上限")
-    run.add_argument("--max-latency", type=int, default=600, help="秒")
+    run.add_argument(
+        "--soft-latency", type=int, default=None, help="软延迟预算（秒，默认 90）"
+    )
+    run.add_argument(
+        "--max-latency", type=int, default=None, help="硬延迟预算（秒，默认 120）"
+    )
     run.add_argument("--max-sources", type=int, default=4)
     run.add_argument("--runs-dir", default=None)
     run.add_argument("--think", action="store_true", help="启用模型思考模式")
@@ -79,6 +84,12 @@ def build_parser() -> argparse.ArgumentParser:
     ev_run.add_argument("--runs-dir", default=None)
     ev_run.add_argument("--max-cloud-calls", type=int, default=6)
     ev_run.add_argument("--max-cost", type=float, default=0.05)
+    ev_run.add_argument(
+        "--soft-latency", type=int, default=None, help="软延迟预算（秒，默认 90）"
+    )
+    ev_run.add_argument(
+        "--max-latency", type=int, default=None, help="硬延迟预算（秒，默认 120）"
+    )
     ev_run.add_argument("--max-sources", type=int, default=4)
     ev_run.add_argument("--cache", choices=["record", "replay", "live", "auto"], default="record")
     ev_run.add_argument("--seed", type=int, default=None)
@@ -93,7 +104,65 @@ def build_parser() -> argparse.ArgumentParser:
     ev_report = ev_sub.add_parser("report", help="从评测运行目录生成指标与报告")
     ev_report.add_argument("runs_dir", help="评测运行目录")
     ev_report.add_argument("--out", default=None, help="报告输出路径（默认 <runs>/report.md）")
+    ev_report.add_argument(
+        "--annotations",
+        action="append",
+        default=[],
+        help="人工语义抽检标注 JSONL（可重复；带标注时重写 metrics/report）",
+    )
     ev_report.add_argument("--json", action="store_true", help="先输出 metrics.json 路径")
+
+    ev_sample = ev_sub.add_parser("sample", help="生成 C2 语义抽检抽样工作表")
+    ev_sample.add_argument("runs_dir", help="评测运行目录")
+    ev_sample.add_argument("--n", type=int, default=10, help="抽样任务数")
+    ev_sample.add_argument("--seed", type=int, default=42, help="抽样随机种子")
+    ev_sample.add_argument(
+        "--out", default=None, help="工作表输出路径（默认 <runs>/annotations/sheet.jsonl）"
+    )
+    ev_sample.add_argument("--json", action="store_true", help="输出抽样清单 JSON")
+
+    ev_summary = ev_sub.add_parser("summary", help="生成脱敏入库评测摘要")
+    ev_summary.add_argument("runs_dir", help="评测运行目录")
+    ev_summary.add_argument(
+        "--annotations",
+        action="append",
+        default=[],
+        help="语义抽检标注 JSONL（可重复）",
+    )
+    ev_summary.add_argument(
+        "--out", default=None, help="摘要输出路径（默认 reports/eval-summaries/<eval_id>.json）"
+    )
+
+    cleanup = sub.add_parser("cleanup", help="清理过期 raw 全文（默认 dry-run）")
+    cleanup.add_argument(
+        "--root",
+        action="append",
+        default=None,
+        help="清理根目录（可重复；默认 config.runs_dir 与 ROOT/evals）",
+    )
+    cleanup.add_argument(
+        "--raw-older-than-days",
+        type=int,
+        default=None,
+        help="raw 保留天数（默认 IC_RAW_RETENTION_DAYS 或 14）",
+    )
+    cleanup.add_argument(
+        "--include-cache", action="store_true", help="同时清理过期 cache JSON"
+    )
+    cleanup.add_argument(
+        "--cache-older-than-days",
+        type=int,
+        default=None,
+        help="cache 保留天数（默认 IC_CACHE_RETENTION_DAYS 或 30）",
+    )
+    cleanup_group = cleanup.add_mutually_exclusive_group()
+    cleanup_group.add_argument(
+        "--dry-run", action="store_true", help="只统计不删除（默认）"
+    )
+    cleanup_group.add_argument(
+        "--apply", action="store_true", help="执行删除"
+    )
+    cleanup.add_argument("--json", action="store_true", help="输出 JSON 统计")
     return parser
 
 
@@ -111,11 +180,15 @@ def _config_from_args(args) -> Config:
         overrides["think"] = True
     if getattr(args, "seed", None) is not None:
         overrides["seed"] = args.seed
+    if getattr(args, "soft_latency", None) is not None:
+        overrides["soft_latency_s"] = args.soft_latency
+    if getattr(args, "max_latency", None) is not None:
+        overrides["max_latency_s"] = args.max_latency
     return Config.from_env(**overrides)
 
 
 def _llm(config: Config) -> OllamaClient:
-    return OllamaClient(
+    client = OllamaClient(
         config.ollama_host,
         config.model,
         think=config.think,
@@ -125,6 +198,8 @@ def _llm(config: Config) -> OllamaClient:
         seed=config.seed,
         timeout=config.request_timeout,
     )
+    client.verify_num_predict = config.verify_num_predict
+    return client
 
 
 def _print_provider_error(exc: ProviderError) -> None:
@@ -248,7 +323,8 @@ def cmd_run(args) -> int:
         local_only=args.local_only,
         max_cloud_calls=args.max_cloud_calls,
         max_cost_usd=args.max_cost,
-        max_latency_s=args.max_latency,
+        soft_latency_s=config.soft_latency_s,
+        max_latency_s=config.max_latency_s,
         max_sources=args.max_sources,
         approve=approve,
         cache_mode=args.cache,
@@ -295,6 +371,15 @@ def cmd_run(args) -> int:
                 print(f"  - {gap}")
         print("\n运行目录：", result.run_dir)
         print("报告：", result.run_dir / "report.md")
+        retention = result.retention
+        if isinstance(retention, dict):
+            print(
+                "raw 自动清理："
+                f"保留期={retention.get('raw_retention_days')}天，"
+                f"候选={retention.get('candidate_files', 0)}，"
+                f"删除={retention.get('auto_purged_files', 0)}，"
+                f"释放字节={retention.get('auto_purged_bytes', 0)}"
+            )
 
     return 0 if result.status in {"ok", "partial"} else 2
 
@@ -381,15 +466,29 @@ def cmd_replay(args) -> int:
 def cmd_eval(args) -> int:
     from .eval import (
         EvalError,
+        apply_annotations,
         load_tasks,
         render_cli_summary,
         render_report,
         run_tasks,
+        write_eval_summary,
         write_report_json,
     )
+    from .annotations import (
+        AnnotationError,
+        sample_annotations,
+    )
+    from .schema import SchemaError
 
     if args.eval_command == "report":
         runs_dir = Path(args.runs_dir).expanduser()
+        annotations = getattr(args, "annotations", None) or []
+        if annotations:
+            try:
+                apply_annotations(runs_dir, annotations)
+            except (AnnotationError, EvalError) as exc:
+                print(f"错误: {exc}", file=sys.stderr)
+                return 1
         try:
             report = render_report(runs_dir)
         except EvalError as exc:
@@ -406,6 +505,50 @@ def cmd_eval(args) -> int:
             print(runs_dir / "metrics.json")
         else:
             print(report)
+        return 0
+
+    if args.eval_command == "sample":
+        eval_dir = Path(args.runs_dir).expanduser()
+        out = (
+            Path(args.out).expanduser()
+            if args.out
+            else eval_dir / "annotations" / "sheet.jsonl"
+        )
+        try:
+            result = sample_annotations(
+                eval_dir, n=args.n, seed=args.seed, out=out
+            )
+        except AnnotationError as exc:
+            print(f"错误: {exc}", file=sys.stderr)
+            return 1
+        manifest = {k: v for k, v in result.items() if k != "rows"}
+        if args.json:
+            print(json.dumps(manifest, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"抽样 {manifest['selected_count']} 条任务，"
+                f"引用对 {manifest['pairs_count']} 行 → {out}"
+            )
+            print(
+                f"seed={manifest['seed']}；forced_causal="
+                f"{manifest['forced_causal_task_ids']}；quotas={manifest['quotas']}"
+            )
+            print(f"抽样清单：{out.with_name(out.stem + '.manifest.json')}")
+        return 0
+
+    if args.eval_command == "summary":
+        runs_dir = Path(args.runs_dir).expanduser()
+        out = Path(args.out).expanduser() if args.out else None
+        try:
+            target = write_eval_summary(
+                runs_dir,
+                getattr(args, "annotations", None) or None,
+                out,
+            )
+        except (EvalError, AnnotationError, SchemaError) as exc:
+            print(f"错误: {exc}", file=sys.stderr)
+            return 1
+        print(target)
         return 0
 
     config = _config_from_args(args)
@@ -426,6 +569,8 @@ def cmd_eval(args) -> int:
     options = RunOptions(
         max_cloud_calls=args.max_cloud_calls,
         max_cost_usd=args.max_cost,
+        soft_latency_s=config.soft_latency_s,
+        max_latency_s=config.max_latency_s,
         max_sources=args.max_sources,
         approve=lambda method: True,
         cache_mode=args.cache,
@@ -461,7 +606,74 @@ def cmd_eval(args) -> int:
         print("报告：", summary["runs_dir"] / "report.md")
         print("指标 JSON：", metrics_path)
         print("报告 JSON：", summary["runs_dir"] / "report.json")
+        retention = summary.get("retention")
+        if isinstance(retention, dict):
+            print(
+                "raw 自动清理："
+                f"保留期={retention.get('raw_retention_days')}天，"
+                f"候选={retention.get('candidate_files', 0)}，"
+                f"删除={retention.get('auto_purged_files', 0)}，"
+                f"释放字节={retention.get('auto_purged_bytes', 0)}"
+            )
     return 0 if summary["completed"] else 1
+
+
+def cmd_cleanup(args) -> int:
+    from .retention import purge
+
+    config = Config.from_env()
+    roots = (
+        [Path(root).expanduser() for root in args.root]
+        if args.root
+        else [config.runs_dir, ROOT / "evals"]
+    )
+    raw_days = (
+        args.raw_older_than_days
+        if args.raw_older_than_days is not None
+        else config.raw_retention_days
+    )
+    cache_days = (
+        args.cache_older_than_days
+        if args.cache_older_than_days is not None
+        else config.cache_retention_days
+    )
+    if raw_days < 0 or cache_days < 0:
+        print("错误: 保留期不能为负数", file=sys.stderr)
+        return 1
+    for root in roots:
+        if root.exists() and not root.is_dir():
+            print(f"错误: root 不是目录：{root}", file=sys.stderr)
+            return 1
+    result = purge(
+        roots,
+        raw_older_than_days=raw_days,
+        include_cache=args.include_cache,
+        cache_older_than_days=cache_days,
+        apply=bool(args.apply),
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        mode = "APPLY" if args.apply else "DRY-RUN"
+        print(f"cleanup ({mode}) roots={result['roots']} runs={result['runs_scanned']}")
+        raw = result["raw"]
+        print(
+            f"raw: candidates={raw['candidates']} "
+            f"candidate_bytes={raw['candidate_bytes']} "
+            f"deleted={raw['files_deleted']} bytes_freed={raw['bytes_freed']} "
+            f"retention_days={raw['older_than_days']}"
+        )
+        cache = result["cache"]
+        print(
+            f"cache: included={cache['included']} candidates={cache['candidates']} "
+            f"deleted={cache['files_deleted']} bytes_freed={cache['bytes_freed']} "
+            f"retention_days={cache['older_than_days']}"
+        )
+        for warning in result["warnings"]:
+            print(f"警告: {warning}")
+        for error in result["errors"]:
+            print(f"错误: {error}", file=sys.stderr)
+    return 1 if result["errors"] else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -477,6 +689,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_replay(args)
     if args.command == "eval":
         return cmd_eval(args)
+    if args.command == "cleanup":
+        return cmd_cleanup(args)
     parser.error("unknown command")
     return 1
 

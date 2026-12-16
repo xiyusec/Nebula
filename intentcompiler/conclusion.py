@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from .storage import utc_now
 
 GAP_CATEGORIES = (
@@ -10,23 +12,75 @@ GAP_CATEGORIES = (
     "unresolved_conflict",
     "unknown",
 )
+DECISION_RULE_VERSION = "0.3.0"
+LOW_TRUST_CONFIDENCE_CAP = 0.45
+_PLACEHOLDER_GAPS = {
+    "",
+    "无",
+    "无。",
+    "none",
+    "n/a",
+    "na",
+    "null",
+    "no_gap",
+    "no_gaps",
+    "missing",
+}
+_EVIDENCE_ID_RE = re.compile(r"^ev_[a-z0-9_]+$")
+_TEXT_NORMALIZE_RE = re.compile(
+    r"[\s\"'“”‘’「」『』，。！？；：,.!?;:（）()【】\[\]]+"
+)
+
+_VERDICT_FALLBACK_TEXT = {
+    "supported": "证据支持该主张。",
+    "refuted": "证据反驳该主张，该主张不成立。",
+    "mixed": "证据部分支持、部分反驳该主张。",
+    "insufficient": "证据不足，无法形成可决策结论。",
+    "unresolved_conflict": "证据相互冲突，无法判定。",
+    "evidence_irrelevant": "证据与主张无关，无法判定。",
+    "low_trust_only": "仅有低可信来源支持，不足以形成可决策结论。",
+    "undetermined": "证据不足，无法形成可决策结论。",
+    "blocked": "证据不足，无法形成可决策结论。",
+}
+
+
+def _normalize_text(text: str) -> str:
+    return _TEXT_NORMALIZE_RE.sub("", str(text or "")).lower()
+
+
+def clean_advisory_gaps(values) -> list[str]:
+    """Drop placeholder/dirty draft gaps and dedupe (truncate 300, max 10)."""
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in values or []:
+        text = str(raw).strip()
+        if not text or text.lower() in _PLACEHOLDER_GAPS:
+            continue
+        if text in GAP_CATEGORIES:
+            continue
+        if _EVIDENCE_ID_RE.fullmatch(text):
+            continue
+        text = text[:300]
+        if text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+        if len(result) >= 10:
+            break
+    return result
 
 
 def classify_partial_categories(conclusion: dict) -> list[str]:
     """Derive partial categories from structured claim/conclusion fields.
 
-    - conflicting claim -> unresolved_conflict
     - unsupported claim -> its gap_category (or unknown when absent)
-    - partial caused only by gaps (all claims supported) -> evidence_insufficient
+    - partial caused only by low-trust blocking -> evidence_insufficient
     """
     if conclusion.get("status") != "partial":
         return []
     categories: set[str] = set()
     for claim in conclusion.get("claims", []):
-        status = claim.get("status")
-        if status == "conflicting":
-            categories.add("unresolved_conflict")
-        elif status == "unsupported":
+        if claim.get("status") == "unsupported":
             category = claim.get("gap_category")
             categories.add(
                 category if category in GAP_CATEGORIES else "unknown"
@@ -131,10 +185,13 @@ def assemble_conclusion(
     method_cards: list[dict],
     run_id: str | None = None,
     replay: dict | None = None,
+    degraded: bool = False,
+    degradation_reason: str | None = None,
 ) -> dict:
     valid_ids = {item["evidence_id"] for item in evidence}
     trust_by_id = {item["evidence_id"]: item["trust"] for item in evidence}
     low_trust_only: list[str] = []
+    low_trust_claim_ids: list[str] = []
     claims = []
     seen_text: set[str] = set()
     for raw in draft.get("claims", [])[:6]:
@@ -143,11 +200,15 @@ def assemble_conclusion(
             continue
         seen_text.add(text)
 
-        status = raw.get("status", "unsupported")
+        status = str(raw.get("status", "unsupported"))
+        if status not in {"supported", "conflicting", "unsupported"}:
+            status = "unsupported"
         confidence = _clamp(float(raw.get("confidence", 0.0)))
+        original_confidence = round(confidence, 2)
         refs = [ref for ref in raw.get("evidence_refs", []) if ref in valid_ids]
         gap = str(raw.get("gap_reason") or "").strip()[:500]
         gap_category = str(raw.get("gap_category") or "").strip()
+        confidence_adjustment: dict | None = None
 
         if status in {"supported", "conflicting"} and not refs:
             status = "unsupported"
@@ -159,8 +220,14 @@ def assemble_conclusion(
             if gap_category not in GAP_CATEGORIES:
                 gap_category = "unknown"
         elif refs and all(trust_by_id[ref] == "low" for ref in refs):
-            confidence = min(confidence, 0.45)
+            confidence = min(confidence, LOW_TRUST_CONFIDENCE_CAP)
+            confidence_adjustment = {
+                "reason": "low_trust_only",
+                "cap": LOW_TRUST_CONFIDENCE_CAP,
+                "original": original_confidence,
+            }
             low_trust_only.append(text[:40])
+            low_trust_claim_ids.append(f"c{len(claims) + 1}")
 
         claim = {
             "claim_id": f"c{len(claims) + 1}",
@@ -172,6 +239,8 @@ def assemble_conclusion(
         if status == "unsupported":
             claim["gap_reason"] = gap
             claim["gap_category"] = gap_category
+        if confidence_adjustment is not None:
+            claim["confidence_adjustment"] = confidence_adjustment
         claims.append(claim)
 
     if not claims:
@@ -187,18 +256,15 @@ def assemble_conclusion(
             }
         ]
 
-    gaps = [
-        str(item).strip()[:300]
-        for item in draft.get("gaps", [])
-        if str(item).strip()
+    blocking_claim_ids = [
+        claim["claim_id"]
+        for claim in claims
+        if claim["status"] == "unsupported" or claim.get("confidence_adjustment")
     ]
+    gaps: list[str] = []
     for claim in claims:
         if claim["status"] == "unsupported":
             gaps.append(claim["gap_reason"])
-    for url in evidence_pack["coverage"]["missing"]:
-        gaps.append(f"来源不可用：{url}")
-    if len(evidence) < 2:
-        gaps.append(f"仅获取到 {len(evidence)} 条证据，交叉验证不足")
     if low_trust_only:
         gaps.append(
             "以下主张仅由低可信来源支持，置信度已下调："
@@ -206,10 +272,54 @@ def assemble_conclusion(
         )
     gaps = _unique(gaps, 10)
 
-    if any(claim["status"] != "supported" for claim in claims) or gaps:
+    advisories = clean_advisory_gaps(draft.get("gaps", []))
+    for url in (evidence_pack.get("coverage") or {}).get("missing", []):
+        advisories.append(f"来源不可用：{url}")
+    if len(evidence) < 2:
+        advisories.append(f"仅获取到 {len(evidence)} 条证据，交叉验证不足")
+    advisories = _unique(advisories, 10)
+
+    if any(claim["status"] == "unsupported" for claim in claims) or low_trust_only:
         status = "partial"
     else:
         status = "ok"
+
+    if status == "ok":
+        has_supported = any(claim["status"] == "supported" for claim in claims)
+        has_conflicting = any(
+            claim["status"] == "conflicting" for claim in claims
+        )
+        if has_supported and has_conflicting:
+            verdict = "mixed"
+        elif has_conflicting:
+            verdict = "refuted"
+        else:
+            verdict = "supported"
+    else:
+        unsupported_categories = {
+            claim.get("gap_category")
+            for claim in claims
+            if claim["status"] == "unsupported"
+        }
+        if "unresolved_conflict" in unsupported_categories:
+            verdict = "unresolved_conflict"
+        elif low_trust_only and not any(
+            claim["status"] == "unsupported" for claim in claims
+        ):
+            verdict = "low_trust_only"
+        elif "evidence_insufficient" in unsupported_categories:
+            verdict = "insufficient"
+        elif "evidence_irrelevant" in unsupported_categories:
+            verdict = "evidence_irrelevant"
+        else:
+            verdict = "undetermined"
+    decision = {
+        "sufficient": status == "ok",
+        "verdict": verdict,
+        "rule_version": DECISION_RULE_VERSION,
+        "blocking_claim_ids": blocking_claim_ids,
+        "low_trust_downgraded": bool(low_trust_only),
+    }
 
     overall = _clamp(float(draft.get("overall_confidence", 0.5)))
     if any(claim["status"] == "unsupported" for claim in claims):
@@ -222,10 +332,15 @@ def assemble_conclusion(
 
     conclusion_text = str(draft.get("conclusion") or "").strip()[:4000]
     if not conclusion_text:
-        supported = [
-            claim["text"] for claim in claims if claim["status"] == "supported"
-        ]
-        conclusion_text = "；".join(supported) or "证据不足，未能形成结论。"
+        conclusion_text = _VERDICT_FALLBACK_TEXT.get(
+            verdict, "证据不足，未能形成结论。"
+        )
+    elif any(
+        claim["status"] == "conflicting"
+        and _normalize_text(conclusion_text) == _normalize_text(claim["text"])
+        for claim in claims
+    ):
+        conclusion_text = "证据与主张冲突，该主张不成立。"
 
     ttl = min(item["ttl_s"] for item in evidence)
     suffix = intent["intent_id"][4:]
@@ -248,6 +363,10 @@ def assemble_conclusion(
             audit["replay_of"] = replay["replay_of"]
         if replay.get("replay_mode"):
             audit["replay_mode"] = replay["replay_mode"]
+    if degraded:
+        audit["degraded"] = True
+        if degradation_reason:
+            audit["degradation_reason"] = degradation_reason
 
     conclusion = {
         "schema_version": "0.1.0",
@@ -269,6 +388,8 @@ def assemble_conclusion(
             "note": f"TTL 取 {len(evidence)} 条证据的最小值；v0.1 不自动重新抓取。",
         },
         "gaps": gaps,
+        "advisories": advisories,
+        "decision": decision,
         "options": build_options(status, gaps),
         "appeal": {
             "channel": "本地审计日志 + 人工复核队列",
@@ -295,6 +416,8 @@ def blocked_conclusion(
     method_cards: list[dict],
     run_id: str | None = None,
     replay: dict | None = None,
+    degraded: bool = False,
+    degradation_reason: str | None = None,
 ) -> dict:
     suffix = intent["intent_id"][4:]
     gaps = _unique(
@@ -325,6 +448,10 @@ def blocked_conclusion(
             audit["replay_of"] = replay["replay_of"]
         if replay.get("replay_mode"):
             audit["replay_mode"] = replay["replay_mode"]
+    if degraded:
+        audit["degraded"] = True
+        if degradation_reason:
+            audit["degradation_reason"] = degradation_reason
 
     return {
         "schema_version": "0.1.0",
@@ -356,10 +483,133 @@ def blocked_conclusion(
             "note": "无证据可计算 TTL",
         },
         "gaps": gaps,
+        "advisories": [],
+        "decision": {
+            "sufficient": False,
+            "verdict": "blocked",
+            "rule_version": DECISION_RULE_VERSION,
+            "blocking_claim_ids": ["c1"],
+            "low_trust_downgraded": False,
+        },
         "options": build_options("blocked", gaps),
         "appeal": {
             "channel": "本地审计日志 + 人工复核队列",
             "instructions": "打开 evidence.json 查看抓取失败原因；补充来源后重新运行。",
+            "deadline_days": 30,
+        },
+        "audit": audit,
+        "value_judgment_deferred": True,
+    }
+
+
+def degraded_conclusion(
+    intent: dict,
+    evidence: list[dict],
+    evidence_pack: dict,
+    *,
+    model_name: str,
+    redactions_applied: bool,
+    method_cards: list[dict],
+    latency_budget_s: int | float,
+    run_id: str | None = None,
+    replay: dict | None = None,
+) -> dict:
+    """Build a structured latency-budget degraded card (never an error)."""
+    gap_text = f"超出延迟预算（{int(latency_budget_s)} 秒），未完成核验"
+    if not evidence:
+        conclusion = blocked_conclusion(
+            intent,
+            evidence_pack,
+            model_name=model_name,
+            redactions_applied=redactions_applied,
+            method_cards=method_cards,
+            run_id=run_id,
+            replay=replay,
+            degraded=True,
+            degradation_reason="latency_budget",
+        )
+        gaps = _unique([gap_text, *conclusion.get("gaps", [])], 10)
+        conclusion["gaps"] = gaps
+        conclusion["options"] = build_options("blocked", gaps)
+        return conclusion
+
+    suffix = intent["intent_id"][4:]
+    claim_text = str(intent.get("normalized_goal") or intent.get("raw_intent") or "待核验主张")[:1000]
+    advisories = []
+    for url in (evidence_pack.get("coverage") or {}).get("missing", []):
+        advisories.append(f"来源不可用：{url}")
+    if len(evidence) < 2:
+        advisories.append(f"仅获取到 {len(evidence)} 条证据，交叉验证不足")
+    advisories = _unique(advisories, 10)
+    audit = {
+        "trace_id": f"trc_{suffix}",
+        "evidence_pack_id": evidence_pack["evidence_pack_id"],
+        "method_cards": method_cards,
+        "models": [
+            {"role": "planner", "name": model_name},
+            {"role": "verifier", "name": model_name},
+        ],
+        "redactions_applied": redactions_applied,
+        "replayable": True,
+        "degraded": True,
+        "degradation_reason": "latency_budget",
+    }
+    if run_id:
+        audit["run_id"] = run_id
+    if replay:
+        if replay.get("replay_of"):
+            audit["replay_of"] = replay["replay_of"]
+        if replay.get("replay_mode"):
+            audit["replay_mode"] = replay["replay_mode"]
+    ttl = min(item["ttl_s"] for item in evidence)
+    gaps = [gap_text]
+    claims = [
+        {
+            "claim_id": "c1",
+            "text": claim_text,
+            "status": "unsupported",
+            "confidence": 0.0,
+            "evidence_refs": [],
+            "gap_reason": gap_text,
+            "gap_category": "evidence_insufficient",
+        }
+    ]
+    return {
+        "schema_version": "0.1.0",
+        "conclusion_id": f"con_{suffix}",
+        "intent_id": intent["intent_id"],
+        "created_at": utc_now(),
+        "status": "partial",
+        "conclusion": "超出延迟预算，未完成核验；请稍后重试或缩小检索范围。",
+        "claims": claims,
+        "confidence": {
+            "overall": 0.0,
+            "basis": "因延迟预算降级，未完成核验",
+            "calibration": "uncalibrated",
+        },
+        "freshness": {
+            "as_of": utc_now(),
+            "ttl_s": int(ttl),
+            "stale": False,
+            "note": f"TTL 取 {len(evidence)} 条证据的最小值；v0.1 不自动重新抓取。",
+        },
+        "gaps": gaps,
+        "advisories": advisories,
+        "decision": {
+            "sufficient": False,
+            "verdict": "insufficient",
+            "rule_version": DECISION_RULE_VERSION,
+            "blocking_claim_ids": ["c1"],
+            "low_trust_downgraded": False,
+        },
+        "partial_categories": ["evidence_insufficient"],
+        "options": build_options("partial", gaps),
+        "appeal": {
+            "channel": "本地审计日志 + 人工复核队列",
+            "instructions": (
+                "若结论与你的判断不符，用 audit.trace_id 打开证据包，"
+                "标记具体 claim_id 并附反例来源；系统生成复核任务，不直接改写原结论。"
+            ),
             "deadline_days": 30,
         },
         "audit": audit,
@@ -380,6 +630,15 @@ def render_report(
         "",
         f"- 意图：{intent['raw_intent']}",
         f"- 状态：**{conclusion['status']}**",
+        *(
+            [
+                f"- 判定：**{conclusion['decision']['verdict']}**"
+                f"（sufficient={str(conclusion['decision']['sufficient']).lower()}，"
+                f"rule={conclusion['decision']['rule_version']}）"
+            ]
+            if conclusion.get("decision")
+            else []
+        ),
         f"- 置信度：{conclusion['confidence']['overall']:.2f}",
         f"- 路由首选：{primary_method or '无'}",
         "",
@@ -410,6 +669,10 @@ def render_report(
     if conclusion.get("gaps"):
         lines.extend(["", "## 缺口", ""])
         lines.extend(f"- {gap}" for gap in conclusion["gaps"])
+
+    if conclusion.get("advisories"):
+        lines.extend(["", "## 非阻断提示", ""])
+        lines.extend(f"- {item}" for item in conclusion["advisories"])
 
     lines.extend(["", "## 可执行选项", ""])
     for option in conclusion["options"]:

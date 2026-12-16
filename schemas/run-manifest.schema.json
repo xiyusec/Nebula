@@ -26,6 +26,7 @@
   ],
   "properties": {
     "schema_version": { "const": "0.2.0" },
+    "decision_rule_version": { "type": "string" },
     "run_id": { "type": "string", "pattern": "^run_[A-Za-z0-9_]+$" },
     "intent_id": { "type": "string", "pattern": "^int_[a-z0-9_]+$" },
     "created_at": { "type": "string", "format": "date-time" },
@@ -124,7 +125,9 @@
         "max_sources": { "type": "integer", "minimum": 0 },
         "used_calls": { "type": "integer", "minimum": 0 },
         "used_cost_usd": { "type": "number", "minimum": 0 },
-        "elapsed_s": { "type": "number", "minimum": 0 }
+        "elapsed_s": { "type": "number", "minimum": 0 },
+        "soft_latency_s": { "type": "integer", "minimum": 0 },
+        "max_latency_s": { "type": "integer", "minimum": 0 }
       }
     },
     "usage": {

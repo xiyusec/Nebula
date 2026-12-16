@@ -114,12 +114,14 @@ class PartialClassificationTest(unittest.TestCase):
         self.assertEqual(conclusion["claims"][0]["gap_category"], "evidence_insufficient")
         Validator(self.schema).validate(conclusion)
 
-    def test_unresolved_conflict_category(self):
+    def test_conflicting_claim_is_ok_refuted(self):
         conclusion = _assemble(
             [_claim("conflicting", refs=["ev_1", "ev_2"])]
         )
-        self.assertEqual(conclusion["status"], "partial")
-        self.assertEqual(conclusion["partial_categories"], ["unresolved_conflict"])
+        self.assertEqual(conclusion["status"], "ok")
+        self.assertNotIn("partial_categories", conclusion)
+        self.assertEqual(conclusion["decision"]["verdict"], "refuted")
+        self.assertTrue(conclusion["decision"]["sufficient"])
         Validator(self.schema).validate(conclusion)
 
     def test_missing_category_falls_back_to_unknown(self):
@@ -128,19 +130,27 @@ class PartialClassificationTest(unittest.TestCase):
         self.assertEqual(conclusion["claims"][0]["gap_category"], "unknown")
         Validator(self.schema).validate(conclusion)
 
-    def test_gaps_only_partial_is_evidence_insufficient(self):
+    def test_gaps_only_becomes_advisory_ok(self):
         conclusion = _assemble(
             [_claim("supported", refs=["ev_1"])],
             gaps=["综述全文不可得"],
         )
-        self.assertEqual(conclusion["status"], "partial")
-        self.assertEqual(conclusion["partial_categories"], ["evidence_insufficient"])
+        self.assertEqual(conclusion["status"], "ok")
+        self.assertEqual(conclusion["decision"]["verdict"], "supported")
+        self.assertTrue(conclusion["decision"]["sufficient"])
+        self.assertEqual(conclusion["gaps"], [])
+        self.assertIn("综述全文不可得", conclusion["advisories"])
         Validator(self.schema).validate(conclusion)
 
     def test_multiple_categories_are_multi_label(self):
         conclusion = _assemble(
             [
-                _claim("conflicting", text="存在冲突的主张", refs=["ev_1"]),
+                _claim(
+                    "unsupported",
+                    text="证据相互矛盾的主张",
+                    gap_reason="证据相互矛盾",
+                    gap_category="unresolved_conflict",
+                ),
                 _claim(
                     "unsupported",
                     text="证据无关的主张",
@@ -295,7 +305,7 @@ class PartialClassificationTest(unittest.TestCase):
             "这并不一定成立。",
         ]:
             self.assertEqual(find_c6_causal_wording(text), [], text)
-        self.assertIn("M0 为提示词层业务约束", C6_DISCLOSURE_NOTE)
+        self.assertIn("提示词层业务约束", C6_DISCLOSURE_NOTE)
         self.assertIn("不改变 status", C6_DISCLOSURE_NOTE)
 
     def test_task_001_annotations_and_prompt_layer_disclosure(self):
@@ -393,13 +403,13 @@ class PartialClassificationTest(unittest.TestCase):
             )
             self.assertEqual(summary["metrics"]["status_distribution"]["ok"], 1)
             self.assertIn("C6 因果措辞披露", report_md)
-            self.assertIn("M0 未做运行时降级", report_md)
+            self.assertIn("未做运行时降级", report_md)
             self.assertIn("睡眠不足会显著增加阿尔茨海默病风险", report_md)
             self.assertIn("包含上述 `status=ok` 的违规样本", report_md)
 
 
 class EvalMetricsM0Test(unittest.TestCase):
-    def test_twenty_mock_tasks_partial_and_ok_only_zero(self):
+    def test_twenty_mock_tasks_ok_with_advisories_and_mock_metrics(self):
         tasks = load_tasks(ROOT / "eval/tasks/dev.jsonl")
         self.assertEqual(len(tasks), 20)
         with tempfile.TemporaryDirectory() as tmp:
@@ -415,10 +425,12 @@ class EvalMetricsM0Test(unittest.TestCase):
             )
             metrics = summary["metrics"]
             self.assertEqual(summary["completed"], 20)
-            self.assertEqual(metrics["partial_rate"], 1.0)
-            self.assertEqual(metrics["decision_sufficiency_rate"], 0.0)
-            self.assertEqual(metrics["decision_sufficiency_rate_ok_only"], 0.0)
-            self.assertEqual(metrics["status_distribution"]["partial"], 20)
+            # M1 terminal semantics: FakeLLM claims are supported/conflicting
+            # (decidable), draft gaps become advisories, so all 20 are ok.
+            self.assertEqual(metrics["partial_rate"], 0.0)
+            self.assertEqual(metrics["decision_sufficiency_rate"], 1.0)
+            self.assertEqual(metrics["decision_sufficiency_rate_ok_only"], 1.0)
+            self.assertEqual(metrics["status_distribution"]["ok"], 20)
             self.assertEqual(metrics["data_source"], "mock")
             self.assertEqual(metrics["sections"]["quality"]["data_source"], "mock")
             self.assertIsNone(metrics["semantic_support_rate"])
@@ -439,19 +451,17 @@ class EvalMetricsM0Test(unittest.TestCase):
                     "unknown",
                 },
             )
-            self.assertEqual(
-                sum(metrics["partial_breakdown"].values()), 20
-            )
+            self.assertEqual(sum(metrics["partial_breakdown"].values()), 0)
             for record in summary["records"]:
-                self.assertEqual(record["status"], "partial")
+                self.assertEqual(record["status"], "ok")
                 self.assertEqual(record["data_source"], "mock")
                 self.assertGreaterEqual(record["search_calls"], 1)
                 self.assertGreaterEqual(record["extract_calls"], 1)
                 self.assertEqual(record["credits"], 0.0)
                 self.assertEqual(record["credits_source"], "mock_zero")
-                self.assertEqual(record["decision_score"], 0)
+                self.assertEqual(record["decision_score"], 3)
                 self.assertIn("elapsed_s", record)
-                self.assertTrue(record["partial_categories"])
+                self.assertEqual(record.get("partial_categories", []), [])
 
             report_path = eval_dir / "report.md"
             self.assertTrue(report_path.exists())
@@ -461,7 +471,7 @@ class EvalMetricsM0Test(unittest.TestCase):
             self.assertIn("data_source = mock", report)
             self.assertIn("数据来源：mock", report)
             self.assertIn("决策充分率（ok-only）", report)
-            self.assertIn("0.0%", report)
+            self.assertIn("100.0%", report)
             self.assertIn("partial 构成", report)
             self.assertIn("未测（需人工抽检）", report)
             self.assertIn("结构性指标", report)
@@ -1127,10 +1137,9 @@ class RunArtifactsM0Test(unittest.TestCase):
             target = load_run(Path(replayed["run_dir"]))
             diff = diff_runs(bundle, target)
             self.assertFalse(diff["material"])
-            self.assertEqual(
-                target.conclusion["partial_categories"],
-                ["unresolved_conflict"],
-            )
+            self.assertEqual(target.conclusion["status"], "ok")
+            self.assertEqual(target.conclusion["decision"]["verdict"], "mixed")
+            self.assertNotIn("partial_categories", target.conclusion)
 
 
 if __name__ == "__main__":

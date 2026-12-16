@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import http.client
 import urllib.error
 import urllib.request
 from typing import Callable
@@ -62,6 +63,7 @@ class OllamaClient:
         validate: Callable[[dict], None] | None = None,
         retries: int = 2,
         call_name: str | None = None,
+        max_tokens: int | None = None,
     ) -> dict:
         last_error = ""
         last_raw = ""
@@ -69,7 +71,11 @@ class OllamaClient:
         use_schema = True
         for attempt in range(retries + 1):
             content, data = self._chat(
-                system, prompt, schema, use_schema=use_schema
+                system,
+                prompt,
+                schema,
+                use_schema=use_schema,
+                max_tokens=max_tokens,
             )
             last_raw = content
             self.last_raw = content
@@ -85,7 +91,11 @@ class OllamaClient:
                 # JSON mode before spending another repair attempt.
                 use_schema = False
                 content, data = self._chat(
-                    system, prompt, schema, use_schema=False
+                    system,
+                    prompt,
+                    schema,
+                    use_schema=False,
+                    max_tokens=max_tokens,
                 )
                 last_raw = content
                 self.last_raw = content
@@ -147,7 +157,13 @@ class OllamaClient:
 
     # -- internals ---------------------------------------------------------
     def _chat(
-        self, system: str, user: str, schema: dict, *, use_schema: bool = True
+        self,
+        system: str,
+        user: str,
+        schema: dict,
+        *,
+        use_schema: bool = True,
+        max_tokens: int | None = None,
     ) -> tuple[str, dict]:
         payload = {
             "model": self.model,
@@ -160,7 +176,11 @@ class OllamaClient:
             "options": {
                 "temperature": self.temperature,
                 "num_ctx": self.num_ctx,
-                "num_predict": self.num_predict,
+                "num_predict": (
+                    int(max_tokens)
+                    if max_tokens is not None
+                    else self.num_predict
+                ),
                 "seed": self.seed,
             },
         }
@@ -201,3 +221,5 @@ class OllamaClient:
                 f"无法连接 Ollama {self.host}: {exc.reason}。"
                 "请先运行 `ollama serve`，并确认模型已 pull。"
             ) from exc
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise LLMError(f"Ollama 请求超时或连接中断: {exc}") from exc

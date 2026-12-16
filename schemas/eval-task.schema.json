@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://intentcompiler.local/schemas/eval-task.schema.json",
-  "title": "Evaluation Task v0.2",
+  "title": "Evaluation Task v0.3",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,6 +16,19 @@
   "properties": {
     "task_id": { "type": "string", "pattern": "^task_[a-z0-9_]+$" },
     "split": { "enum": ["dev", "test", "holdout"] },
+    "stratum": {
+      "enum": ["supported", "refuted", "insufficient", "mixed"]
+    },
+    "topic_domain": {
+      "enum": [
+        "health",
+        "technology",
+        "law_policy",
+        "science_environment",
+        "economics_workplace",
+        "daily_life"
+      ]
+    },
     "raw_intent": { "type": "string", "minLength": 1 },
     "expected_intent_type": {
       "enum": [

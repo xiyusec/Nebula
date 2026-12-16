@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intentcompiler.local/schemas/semantic-annotation.schema.json",
+  "title": "Semantic Support Annotation v0.3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "eval_id",
+    "task_id",
+    "claim_id",
+    "evidence_ref",
+    "claim_status",
+    "label",
+    "labeler",
+    "labeled_at",
+    "role"
+  ],
+  "properties": {
+    "schema_version": { "const": "0.3.0" },
+    "eval_id": { "type": "string", "minLength": 1 },
+    "task_id": { "type": "string", "pattern": "^task_[a-z0-9_]+$" },
+    "claim_id": { "type": "string", "pattern": "^c[0-9]+$" },
+    "evidence_ref": { "type": "string", "pattern": "^ev_[a-z0-9_]+$" },
+    "claim_status": {
+      "enum": ["supported", "conflicting", "unsupported"]
+    },
+    "label": {
+      "enum": ["support", "partial", "unsupported", "wrong_status"]
+    },
+    "note": { "type": "string", "maxLength": 500 },
+    "labeler": { "type": "string", "minLength": 1 },
+    "labeled_at": { "type": "string", "format": "date" },
+    "role": { "enum": ["primary", "review"] }
+  }
+}

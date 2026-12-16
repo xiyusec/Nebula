@@ -48,6 +48,12 @@
       "maxItems": 10,
       "items": { "type": "string" }
     },
+    "advisories": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "type": "string", "maxLength": 300 }
+    },
+    "decision": { "$ref": "#/$defs/decision" },
     "partial_categories": {
       "type": "array",
       "minItems": 1,
@@ -106,7 +112,8 @@
             "unresolved_conflict",
             "unknown"
           ]
-        }
+        },
+        "confidence_adjustment": { "$ref": "#/$defs/confidence_adjustment" }
       },
       "allOf": [
         {
@@ -134,6 +141,43 @@
         "calibration": {
           "enum": ["uncalibrated", "weak", "reasonable", "strong"]
         }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sufficient", "verdict", "rule_version"],
+      "properties": {
+        "sufficient": { "type": "boolean" },
+        "verdict": {
+          "enum": [
+            "supported",
+            "refuted",
+            "mixed",
+            "insufficient",
+            "unresolved_conflict",
+            "evidence_irrelevant",
+            "low_trust_only",
+            "undetermined",
+            "blocked"
+          ]
+        },
+        "rule_version": { "const": "0.3.0" },
+        "blocking_claim_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^c[0-9]+$" }
+        },
+        "low_trust_downgraded": { "type": "boolean" }
+      }
+    },
+    "confidence_adjustment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "cap"],
+      "properties": {
+        "reason": { "enum": ["low_trust_only"] },
+        "cap": { "type": "number", "minimum": 0, "maximum": 1 },
+        "original": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     },
     "freshness": {
@@ -242,7 +286,9 @@
         "replayable": { "type": "boolean" },
         "run_id": { "type": "string", "pattern": "^run_[A-Za-z0-9_]+$" },
         "replay_of": { "type": "string", "pattern": "^run_[A-Za-z0-9_]+$" },
-        "replay_mode": { "enum": ["offline", "verify", "full"] }
+        "replay_mode": { "enum": ["offline", "verify", "full"] },
+        "degraded": { "type": "boolean" },
+        "degradation_reason": { "type": "string", "maxLength": 100 }
       }
     }
   }

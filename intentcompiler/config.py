@@ -111,6 +111,11 @@ class Config:
     tavily_api_key: str | None = None
     runs_dir: Path = field(default_factory=lambda: ROOT / "runs")
     max_sources: int = 4
+    verify_num_predict: int = 768
+    soft_latency_s: int = 90
+    max_latency_s: int = 120
+    raw_retention_days: int = 14
+    cache_retention_days: int = 30
 
     @classmethod
     def from_env(cls, **overrides) -> "Config":
@@ -136,6 +141,11 @@ class Config:
             "tavily_api_key": api_key,
             "runs_dir": Path(get("IC_RUNS_DIR", str(ROOT / "runs"))),
             "max_sources": _env_int("IC_MAX_SOURCES", 4, env_file),
+            "verify_num_predict": _env_int("IC_VERIFY_NUM_PREDICT", 768, env_file),
+            "soft_latency_s": _env_int("IC_SOFT_LATENCY_S", 90, env_file),
+            "max_latency_s": _env_int("IC_MAX_LATENCY_S", 120, env_file),
+            "raw_retention_days": _env_int("IC_RAW_RETENTION_DAYS", 14, env_file),
+            "cache_retention_days": _env_int("IC_CACHE_RETENTION_DAYS", 30, env_file),
         }
         for key, value in overrides.items():
             if value is not None:
