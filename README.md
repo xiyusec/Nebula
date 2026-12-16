@@ -154,7 +154,7 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 62 项，离线，不需要 Ollama/Tavily
+python3 -m unittest discover -s tests -v   # 63 项，离线，不需要 Ollama/Tavily
 python3 scripts/validate.py                # 54 项：契约、示例、评测任务、30 张卡、交叉引用
 ```
 

@@ -203,6 +203,48 @@ class PartialClassificationTest(unittest.TestCase):
             )
             Validator(self.schema).validate(result.conclusion)
 
+    def test_empty_gap_category_falls_back_to_unknown_without_error(self):
+        class EmptyCategoryLLM(FakeLLM):
+            def json_call(self, **kwargs):
+                obj = super().json_call(**kwargs)
+                if "overall_confidence" in obj:
+                    obj = {
+                        **obj,
+                        "claims": [
+                            {
+                                "text": "现有证据不足",
+                                "status": "unsupported",
+                                "confidence": 0.1,
+                                "evidence_refs": [],
+                                "gap_reason": "现有证据不足",
+                                "gap_category": "",
+                            }
+                        ],
+                        "gaps": [],
+                    }
+                return obj
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Config(model="fake-model", runs_dir=Path(tmp) / "runs")
+            pipeline = VerifyPipeline(
+                EmptyCategoryLLM(),
+                MockProvider(ROOT / "fixtures/mock"),
+                config=config,
+                methods=load_methods(),
+            )
+            result = pipeline.run(
+                "核实睡眠不足是否会显著增加阿尔茨海默病风险",
+                RunOptions(max_cloud_calls=6, max_sources=4),
+            )
+            self.assertEqual(result.status, "partial")
+            self.assertEqual(
+                result.conclusion["partial_categories"], ["unknown"]
+            )
+            self.assertEqual(
+                result.conclusion["claims"][0]["gap_category"], "unknown"
+            )
+            Validator(self.schema).validate(result.conclusion)
+
 
 class EvalMetricsM0Test(unittest.TestCase):
     def test_twenty_mock_tasks_partial_and_ok_only_zero(self):

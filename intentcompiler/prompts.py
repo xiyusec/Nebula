@@ -136,15 +136,10 @@ VERIFY_SCHEMA = {
                         "items": {"type": "string", "pattern": "^ev_[a-z0-9_]+$"},
                     },
                     "gap_reason": {"type": "string"},
-                    "gap_category": {
-                        "type": "string",
-                        "enum": [
-                            "evidence_irrelevant",
-                            "evidence_insufficient",
-                            "unresolved_conflict",
-                            "unknown",
-                        ],
-                    },
+                    # Model output is sanitized in assemble_conclusion; keep the
+                    # decode schema permissive so empty/unknown values do not
+                    # fail an otherwise valid verify response.
+                    "gap_category": {"type": "string"},
                 },
                 "required": ["text", "status", "confidence", "evidence_refs"],
             },
