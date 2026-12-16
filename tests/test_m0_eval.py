@@ -16,8 +16,10 @@ from intentcompiler.conclusion import (
 )
 from intentcompiler.config import ROOT, Config
 from intentcompiler.eval import (
+    C6_DISCLOSURE_NOTE,
     _usage_from_run,
     compute_metrics,
+    find_c6_causal_wording,
     load_tasks,
     render_cli_summary,
     render_report,
@@ -269,16 +271,41 @@ class PartialClassificationTest(unittest.TestCase):
     def test_verify_prompt_states_observational_causality_rule(self):
         self.assertIn("观察性证据只能支持“相关”，不能支持“因果”", VERIFY_SYSTEM)
         self.assertIn("导致 / 会显著增加 / 一定 / 必然", VERIFY_SYSTEM)
+        self.assertIn("除非证据来自干预试验或机制研究", VERIFY_SYSTEM)
         self.assertIn("禁止标 supported", VERIFY_SYSTEM)
 
-    def test_task_001_class_causal_claim_not_supported(self):
+    def test_c6_disclosure_fixed_vocabulary_and_negation(self):
+        for text in [
+            "睡眠不足会显著增加阿尔茨海默病风险",
+            "久坐会显著增加全因死亡率",
+            "长时间加班会降低人均产出",
+            "每天喝八杯水能预防肾结石",
+            "接种流感疫苗能降低心肌梗死风险",
+            "缺觉导致记忆力下降",
+            "这个结论一定成立",
+            "久坐必然有害",
+            "该说法绝对正确",
+        ]:
+            self.assertTrue(find_c6_causal_wording(text), text)
+        for text in [
+            "观察性研究与系统综述显示睡眠不足与痴呆风险升高存在关联。",
+            "现有证据不足以证明睡眠不足直接导致阿尔茨海默病。",
+            "无法证实因果或绝对强度。",
+            "两者有一定关系。",
+            "这并不一定成立。",
+        ]:
+            self.assertEqual(find_c6_causal_wording(text), [], text)
+        self.assertIn("M0 为提示词层业务约束", C6_DISCLOSURE_NOTE)
+        self.assertIn("不改变 status", C6_DISCLOSURE_NOTE)
+
+    def test_task_001_annotations_and_prompt_layer_disclosure(self):
         tasks = {task["task_id"]: task for task in load_tasks(ROOT / "eval/tasks/dev.jsonl")}
         task = tasks["task_001"]
         self.assertEqual(task["expected_intent_type"], "verify")
         self.assertIn("证据不足以证明睡眠不足直接导致阿尔茨海默病", task["must_include_claims"])
         self.assertIn("睡眠不足已被证明直接导致阿尔茨海默病", task["must_not_claim"])
 
-        class CausalWordingLLM(FakeLLM):
+        class SupportedCausalWordingLLM(FakeLLM):
             def json_call(
                 self,
                 *,
@@ -300,51 +327,75 @@ class PartialClassificationTest(unittest.TestCase):
                 if "overall_confidence" in schema.get("properties", {}):
                     obj = {
                         **obj,
-                        "conclusion": "观察性证据支持相关性，但不足以支持因果结论。",
+                        "conclusion": "睡眠不足会显著增加阿尔茨海默病风险",
                         "claims": [
                             {
-                                "text": "观察性研究提示睡眠障碍与痴呆风险升高相关",
-                                "status": "supported",
-                                "confidence": 0.75,
-                                "evidence_refs": ["ev_1"],
-                            },
-                            {
                                 "text": "睡眠不足会显著增加阿尔茨海默病风险",
-                                "status": "conflicting",
+                                "status": "supported",
                                 "confidence": 0.7,
                                 "evidence_refs": ["ev_1", "ev_2"],
-                            },
+                            }
                         ],
                         "overall_confidence": 0.7,
-                        "confidence_basis": "观察性证据只支持相关，不支持因果。",
+                        "confidence_basis": "模型错误地把观察性证据当作因果支持。",
                         "gaps": [],
                     }
                 return obj
 
         with tempfile.TemporaryDirectory() as tmp:
-            config = Config(model="fake-model", runs_dir=Path(tmp) / "runs")
-            pipeline = VerifyPipeline(
-                CausalWordingLLM(),
-                MockProvider(ROOT / "fixtures/mock"),
-                config=config,
-                methods=load_methods(),
+            tmp_path = Path(tmp)
+            eval_dir = tmp_path / "eval"
+            summary = run_tasks(
+                [task],
+                llm=SupportedCausalWordingLLM(),
+                provider=MockProvider(ROOT / "fixtures/mock"),
+                config=Config(model="fake-model", runs_dir=tmp_path / "runs"),
+                options=RunOptions(max_cloud_calls=6, max_sources=4),
+                runs_dir=eval_dir,
             )
-            result = pipeline.run(
-                task["raw_intent"],
-                RunOptions(max_cloud_calls=6, max_sources=4),
+            record = summary["records"][0]
+            # M0 known behavior: prompt-layer constraint only, no runtime downgrade.
+            self.assertEqual(record["status"], "ok")
+            self.assertEqual(record["conclusion_status"], "ok")
+            self.assertEqual(record["decision_score"], 3)
+            self.assertEqual(
+                summary["metrics"]["decision_sufficiency_rate_ok_only"], 1.0
             )
-            self.assertEqual(result.status, "partial")
-            causal_claims = [
-                claim
-                for claim in result.conclusion["claims"]
-                if "显著增加" in claim["text"]
-            ]
-            self.assertTrue(causal_claims)
-            for claim in causal_claims:
-                self.assertIn(claim["status"], {"conflicting", "unsupported"})
-                self.assertNotEqual(claim["status"], "supported")
-            Validator(self.schema).validate(result.conclusion)
-            self.assertTrue(result.conclusion["partial_categories"])
+            conclusion = json.loads(
+                (Path(record["run_dir"]) / "conclusion.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            claim = conclusion["claims"][0]
+            self.assertEqual(claim["status"], "supported")
+            self.assertNotIn("gap_reason", claim)
+            Validator(self.schema).validate(conclusion)
+
+            report_md = (eval_dir / "report.md").read_text(encoding="utf-8")
+            report_json = json.loads(
+                (eval_dir / "report.json").read_text(encoding="utf-8")
+            )
+            disclosure = report_json["c6_disclosure"]
+            self.assertFalse(disclosure["enforced_at_runtime"])
+            self.assertEqual(disclosure["flagged_count"], 1)
+            self.assertEqual(disclosure["flagged_tasks"], ["task_001"])
+            self.assertEqual(disclosure["flagged_ok_tasks"], ["task_001"])
+            self.assertEqual(
+                disclosure["items"][0]["claim_text"],
+                "睡眠不足会显著增加阿尔茨海默病风险",
+            )
+            self.assertIn("会显著增加", disclosure["items"][0]["matches"])
+            self.assertEqual(
+                report_json["sections"]["quality"][
+                    "decision_sufficiency_rate_ok_only"
+                ],
+                1.0,
+            )
+            self.assertEqual(summary["metrics"]["status_distribution"]["ok"], 1)
+            self.assertIn("C6 因果措辞披露", report_md)
+            self.assertIn("M0 未做运行时降级", report_md)
+            self.assertIn("睡眠不足会显著增加阿尔茨海默病风险", report_md)
+            self.assertIn("包含上述 `status=ok` 的违规样本", report_md)
 
 
 class EvalMetricsM0Test(unittest.TestCase):

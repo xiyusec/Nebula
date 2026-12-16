@@ -154,7 +154,7 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 68 项，离线，不需要 Ollama/Tavily
+python3 -m unittest discover -s tests -v   # 69 项，离线，不需要 Ollama/Tavily
 python3 scripts/validate.py                # 54 项：契约、示例、评测任务、30 张卡、交叉引用
 ```
 
@@ -233,6 +233,7 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 - `citation_coverage` 保留为**结构性指标**（检查 supported/conflicting 是否带 `evidence_refs`），不代表引用语义支持主张。
 - `semantic_support_rate` 在未做人工抽检前固定显示“未测（需人工抽检）”，不伪造数字。
 - 成本/延迟：每条任务记录 search/extract 调用次数、credits、工具层估算成本与墙钟时间；汇总平均单任务成本、平均 credits 与 P50/P95 延迟。mock 下 credits 如实为 0；真实 Provider 返回 `usage.credits` 时按返回值统计，否则按调用次数估算（search=1 / extract=1 credit）并注明口径。
+- C6 因果措辞边界（方案 A）：M0 的 C6 规则是**提示词层业务约束**（`VERIFY_SYSTEM` 规则 6），不是确定性运行时校验；结论组装/Schema 只做既有结构校验，不校验措辞，也不会拦截或降级模型输出的 `supported` 因果/绝对措辞主张；真实模型遵守度由 M1 C2 语义抽检与真实基线重跑核验。报告会附带非改变状态的 `c6_disclosure` 固定词表披露（见下“已知限制与 C6 披露”），规则全文/词表/限制见 [`docs/v0.2-design.md`](docs/v0.2-design.md) §11。
 
 `eval/tasks/dev.jsonl` 已放 20 条脱敏 dev 任务。
 
@@ -252,6 +253,13 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 | verify 置信度差均值 | 0.000 | ≤ 0.05 |
 
 `mock` 检索固定为睡眠/阿尔茨海默病样例，非相关任务会得到不可决策的 `partial` 结论，因此 `partial=100%`、`decision_sufficiency_rate(ok-only)=0%`；该轮验证的是意图、路由、核验、回放与评测链路，不是真实检索基线。旧产物没有结构化 partial 分类字段，重跑或 `eval report` 时无法归类的条目计入 `unknown`。真实基线需在 Key 到位（写入仓库根 `.env` 或设置 `TAVILY_API_KEY`）后去掉 `--provider mock` 重跑，详见 [`docs/v0.2-design.md`](docs/v0.2-design.md) §11。
+
+### 已知限制与 C6 披露
+
+- 真实基线 20 条（`data_source=real`）的决策充分率（ok-only）为 **15.0%（3/20：task_002、task_007、task_015）**，该数字按原始结论卡 status 统计，**包含 C6 提示词层约束未拦截的违规样本**。
+- 已知违反 C6 提示词层规则但被模型标为 `supported` 的主张：`task_001`「睡眠不足会显著增加阿尔茨海默病风险」（任务 `partial`）、`task_007`「久坐会显著增加全因死亡率」（任务 `ok`，计入 3/20）、`task_015`「长时间加班会降低人均产出」（任务 `ok`，计入 3/20）。
+- 按报告固定诊断词表另列边界匹配：`task_002`「每天喝八杯水能预防肾结石」（`ok`）、`task_008`「接种流感疫苗能降低心肌梗死风险」（`partial`）、`task_010`「SSD剩余空间过少会导致写入寿命下降」（`partial`）；这些为疑似措辞匹配，需人工/C2 判定。
+- M0 **未做运行时确定性降级**，也不改写 status/ok-only/partial 构成；`report.md` 的“C6 因果措辞披露”章节与 `report.json.c6_disclosure` 列出上述匹配但不改指标。真实模型遵守度由 M1 C2 强制抽检（被标记且带引用任务优先纳入）与真实基线重跑核验，必要时再按 owner 决策收严。
 
 其他候选方向（通用 `MethodRunner`、FTS5 + 向量检索、`m_draft` / `m_citation` 写作链）留到 v0.3+。
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,6 +41,24 @@ CITATION_COVERAGE_NOTE = (
     "不代表引用语义支持主张"
 )
 SEMANTIC_SUPPORT_NOTE = "未测（需人工抽检）"
+C6_DISCLOSURE_PATTERN_TEXT = (
+    r"导致|造成|引起|会显著增加|显著增加|显著降低|会降低|能预防|能降低|"
+    r"(?<![不有])一定(?!程度|范围|数量|比例|时间|关系)|必然|绝对"
+)
+C6_DISCLOSURE_PATTERN = re.compile(C6_DISCLOSURE_PATTERN_TEXT)
+_C6_CLAUSE_BOUNDARY = re.compile(r"[，,。.；;：:！!？?\n]")
+_C6_NEGATION_OR_META = re.compile(
+    r"(?:不足以|无法|不能|尚未|缺乏|难以|未必|没有|并非|未证明|未证实|"
+    r"不支持|不构成|不会|不可|不完全)"
+)
+C6_DISCLOSURE_NOTE = (
+    "C6 因果措辞规则在 M0 为提示词层业务约束（VERIFY_SYSTEM 规则 6），"
+    "结论组装/Schema 只做既有结构校验，不校验措辞，也不做确定性运行时拦截或降级。"
+    "本披露仅按固定词表对 supported 主张做诊断展示，不改变 status、"
+    "decision_sufficiency_rate(ok-only)、partial_categories、credits 或延迟。"
+    "这些结果来自旧提示词层约束下的模型输出，真实模型遵守度由 M1 C2 语义抽检"
+    "与真实基线重跑核验/再收严。"
+)
 PARTIAL_BREAKDOWN_NOTE = (
     "多标签计数：一条 partial 任务可同时命中多类；分类来自结论卡 "
     "claim.status / gap_category / partial_categories，"
@@ -147,6 +166,85 @@ def _conclusion_status(record: dict) -> str | None:
 
 def _credits_note(source: str | None) -> str:
     return _CREDITS_NOTES.get(source or "unknown", _CREDITS_NOTES["unknown"])
+
+
+def find_c6_causal_wording(text: str) -> list[str]:
+    """Return fixed-vocabulary C6 suspected causal/absolute wording matches.
+
+    Matching is clause-based and skips matches preceded by a negation/meta
+    marker in the same clause (e.g. "不足以证明...导致").
+    """
+    matches: list[str] = []
+    for clause in _C6_CLAUSE_BOUNDARY.split(text or ""):
+        clause = clause.strip()
+        if not clause:
+            continue
+        for found in C6_DISCLOSURE_PATTERN.finditer(clause):
+            if _C6_NEGATION_OR_META.search(clause[: found.start()]):
+                continue
+            token = found.group(0)
+            if token not in matches:
+                matches.append(token)
+    return matches
+
+
+def collect_c6_disclosure(records: list[dict]) -> dict:
+    """Build the non-mutating C6 disclosure block for report.md/report.json."""
+    items: list[dict] = []
+    for record in records:
+        run_dir = record.get("run_dir")
+        if not run_dir:
+            continue
+        try:
+            conclusion = json.loads(
+                (Path(run_dir) / "conclusion.json").read_text(encoding="utf-8")
+            )
+        except (OSError, json.JSONDecodeError):
+            continue
+        for claim in conclusion.get("claims") or []:
+            if claim.get("status") != "supported":
+                continue
+            matches = find_c6_causal_wording(str(claim.get("text") or ""))
+            if not matches:
+                continue
+            items.append(
+                {
+                    "task_id": record.get("task_id"),
+                    "task_status": record.get("status")
+                    or record.get("conclusion_status")
+                    or conclusion.get("status"),
+                    "claim_id": claim.get("claim_id"),
+                    "claim_text": claim.get("text"),
+                    "evidence_refs": list(claim.get("evidence_refs") or []),
+                    "matches": matches,
+                }
+            )
+    items.sort(
+        key=lambda item: (
+            str(item.get("task_id") or ""),
+            str(item.get("claim_id") or ""),
+        )
+    )
+    flagged_tasks = sorted(
+        {item["task_id"] for item in items if item.get("task_id")}
+    )
+    flagged_ok_tasks = sorted(
+        {
+            item["task_id"]
+            for item in items
+            if item.get("task_id") and item.get("task_status") == "ok"
+        }
+    )
+    return {
+        "rule_id": "c6_causal_wording_disclosure_v1",
+        "enforced_at_runtime": False,
+        "pattern": C6_DISCLOSURE_PATTERN_TEXT,
+        "flagged_count": len(items),
+        "flagged_tasks": flagged_tasks,
+        "flagged_ok_tasks": flagged_ok_tasks,
+        "items": items,
+        "note": C6_DISCLOSURE_NOTE,
+    }
 
 
 def _usage_from_run(
@@ -715,7 +813,9 @@ def compute_metrics(records: list[dict], meta: dict | None = None) -> dict:
     return base
 
 
-def build_report_artifact(metrics: dict) -> dict:
+def build_report_artifact(
+    metrics: dict, c6_disclosure: dict | None = None
+) -> dict:
     """Structured JSON report artifact with pipeline/quality/cost sections."""
     data_source = metrics.get("data_source")
     notes = {
@@ -734,7 +834,7 @@ def build_report_artifact(metrics: dict) -> dict:
             "mock 运行：离线样例检索，不是真实 Tavily 基线；"
             "质量指标仅用于验证评测链路，不得作为真实基线或达标依据。"
         )
-    return {
+    artifact = {
         "schema_version": "0.3.0",
         "data_source": data_source,
         "model": metrics.get("model"),
@@ -746,6 +846,9 @@ def build_report_artifact(metrics: dict) -> dict:
         "sections": metrics.get("sections"),
         "notes": notes,
     }
+    if c6_disclosure is not None:
+        artifact["c6_disclosure"] = c6_disclosure
+    return artifact
 
 
 def run_tasks(
@@ -817,7 +920,13 @@ def run_tasks(
         json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     (root / "report.json").write_text(
-        json.dumps(build_report_artifact(metrics), ensure_ascii=False, indent=2)
+        json.dumps(
+            build_report_artifact(
+                metrics, collect_c6_disclosure(records)
+            ),
+            ensure_ascii=False,
+            indent=2,
+        )
         + "\n",
         encoding="utf-8",
     )
@@ -928,7 +1037,13 @@ def write_report_json(runs_dir: Path) -> Path:
     effective = _effective_metrics(metrics, records)
     path = runs_dir / "report.json"
     path.write_text(
-        json.dumps(build_report_artifact(effective), ensure_ascii=False, indent=2)
+        json.dumps(
+            build_report_artifact(
+                effective, collect_c6_disclosure(records)
+            ),
+            ensure_ascii=False,
+            indent=2,
+        )
         + "\n",
         encoding="utf-8",
     )
@@ -1240,6 +1355,47 @@ def render_report(runs_dir: Path) -> str:
     )
     for r in unstable:
         lines.append(f"- `{r['task_id']}`：离线回放与原始结论存在实质差异")
+
+    disclosure = collect_c6_disclosure(records)
+    lines.extend(
+        [
+            "",
+            "## C6 因果措辞披露（提示词层约束 · M0 未做运行时降级）",
+            "",
+            f"- {C6_DISCLOSURE_NOTE}",
+            f"- 固定词表：`{C6_DISCLOSURE_PATTERN_TEXT}`",
+        ]
+    )
+    if disclosure["items"]:
+        task_text = "、".join(
+            f"`{task_id}`" for task_id in disclosure["flagged_tasks"]
+        )
+        ok_task_text = (
+            "、".join(f"`{task_id}`" for task_id in disclosure["flagged_ok_tasks"])
+            or "无"
+        )
+        lines.append(
+            f"- 命中 `supported` 主张 {disclosure['flagged_count']} 条，"
+            f"涉及任务：{task_text}；"
+            f"其中 `status=ok` 的任务：{ok_task_text}。"
+        )
+        lines.append(
+            f"- 注意：当前 ok-only={_pct(metrics.get('decision_sufficiency_rate'))}"
+            "（按原始 status 统计，包含上述 `status=ok` 的违规样本）；"
+            "M0 未做运行时降级，这些样本未被剔除或改写。"
+        )
+        for item in disclosure["items"]:
+            refs = "、".join(item.get("evidence_refs") or []) or "无"
+            lines.append(
+                f"- `{item['task_id']}` [{item['task_status']}] "
+                f"`{item['claim_id']}`「{item['claim_text']}」"
+                f"（refs: {refs}；命中词：{'、'.join(item['matches'])}）"
+            )
+    else:
+        lines.append(
+            "- 未发现 `supported` 主张命中固定词表；这不能视为模型已保证遵守 C6"
+            "（M0 无确定性运行时校验）。"
+        )
 
     lines.extend(["", "## 结论", ""])
     if (
