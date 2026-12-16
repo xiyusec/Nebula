@@ -41,7 +41,7 @@ from ..prompts import (
     verify_user,
 )
 from ..providers import Page, ProviderError, SearchResult
-from ..retention import auto_purge
+from ..retention import auto_purge, cleanup_roots
 from ..routing import RouteCandidate, load_methods, route
 from ..schema import SchemaError, Validator
 from ..storage import RunStore, utc_now
@@ -291,7 +291,7 @@ class VerifyPipeline:
             raise PipelineError("意图不能为空")
 
         self.last_retention = auto_purge(
-            [self.config.runs_dir, ROOT / "evals"],
+            cleanup_roots([self.config.runs_dir], ROOT),
             self.config.raw_retention_days,
         )
         started = time.monotonic()

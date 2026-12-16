@@ -6,15 +6,17 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_pipeline import FakeLLM
 
 from intentcompiler.cli import main as cli_main
 from intentcompiler.config import ROOT, Config
+from intentcompiler.eval import run_tasks
 from intentcompiler.pipeline.verify import RunOptions, VerifyPipeline
 from intentcompiler.providers import MockProvider
 from intentcompiler.replay import diff_runs, load_run, replay_offline
-from intentcompiler.retention import auto_purge, purge
+from intentcompiler.retention import auto_purge, cleanup_roots, purge
 from intentcompiler.routing import load_methods
 
 
@@ -56,6 +58,94 @@ def _make_run(
 
 
 class RetentionTest(unittest.TestCase):
+    def test_cleanup_roots_isolate_external_runs_from_repo_evals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_repo = base / "repo"
+            old_run = _make_run(
+                fake_repo / "evals",
+                "old",
+                raw_specs=[("ev_1.txt", 20, 100)],
+            )
+            old_raw = old_run / "raw" / "ev_1.txt"
+            external = base / "external_runs"
+            external.mkdir()
+            self.assertEqual(cleanup_roots([external], fake_repo), [external])
+            auto_purge(cleanup_roots([external], fake_repo), 14)
+            self.assertTrue(old_raw.exists())
+
+            inside = fake_repo / "runs"
+            inside.mkdir()
+            roots = cleanup_roots([inside], fake_repo)
+            self.assertIn(fake_repo / "evals", roots)
+            auto_purge(roots, 14)
+            self.assertFalse(old_raw.exists())
+
+    def test_run_and_run_tasks_cleanup_roots_isolated_from_real_evals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            retired = {"raw_retention_days": 14, "disabled": False, "candidate_files": 0, "auto_purged_files": 0, "auto_purged_bytes": 0, "warnings": []}
+            captured = []
+            def fake_auto(roots, days):
+                captured.append(([Path(r) for r in roots], days))
+                return retired
+
+            runs_dir = tmp_path / "runs"
+            config = Config(
+                model="fake-model",
+                runs_dir=runs_dir,
+                raw_retention_days=14,
+                verify_num_predict=768,
+            )
+            with mock.patch("intentcompiler.pipeline.verify.auto_purge", side_effect=fake_auto):
+                pipeline = VerifyPipeline(
+                    FakeLLM(),
+                    MockProvider(ROOT / "fixtures/mock"),
+                    config=config,
+                    methods=load_methods(),
+                )
+                pipeline.run(
+                    "核实睡眠不足是否会显著增加阿尔茨海默病风险",
+                    RunOptions(max_cloud_calls=6, max_sources=4),
+                )
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(
+                [p.resolve() for p in captured[0][0]], [runs_dir.resolve()]
+            )
+            self.assertNotIn((ROOT / "evals").resolve(), [p.resolve() for p in captured[0][0]])
+
+            captured.clear()
+            task = {
+                "task_id": "task_clean",
+                "split": "dev",
+                "raw_intent": "核实睡眠不足是否会显著增加阿尔茨海默病风险",
+                "expected_intent_type": "verify",
+                "expected_methods_top3": ["m_claim_verify"],
+                "labeler": "tester",
+                "labeled_at": "2026-12-16",
+            }
+            eval_dir = tmp_path / "eval_clean"
+            with mock.patch("intentcompiler.eval.auto_purge", side_effect=fake_auto):
+                summary = run_tasks(
+                    [task],
+                    llm=FakeLLM(),
+                    provider=MockProvider(ROOT / "fixtures/mock"),
+                    config=Config(
+                        model="fake-model",
+                        runs_dir=tmp_path / "runs2",
+                        raw_retention_days=14,
+                        verify_num_predict=768,
+                    ),
+                    options=RunOptions(max_cloud_calls=6, max_sources=4),
+                    runs_dir=eval_dir,
+                )
+            self.assertEqual(summary["completed"], 1)
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(
+                [p.resolve() for p in captured[0][0]], [eval_dir.resolve()]
+            )
+            self.assertNotIn((ROOT / "evals").resolve(), [p.resolve() for p in captured[0][0]])
+
     def test_cleanup_dry_run_no_delete(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

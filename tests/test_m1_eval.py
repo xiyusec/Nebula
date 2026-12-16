@@ -871,6 +871,47 @@ class AnnotationsM1Test(unittest.TestCase):
                 retention["warnings"], ["root missing [LOCAL_PATH]"]
             )
 
+    def test_legacy_records_report_marks_legacy_semantics(self):
+        records = [
+            {
+                "task_id": "task_old",
+                "split": "dev",
+                "status": "ok",
+                "conclusion_status": "ok",
+                "expected_intent_type": "verify",
+                "intent_type": "verify",
+                "routing_hit": True,
+                "citation_coverage": 1.0,
+                "elapsed_s": 1.0,
+                "replay_material": False,
+            }
+        ]
+        metrics = compute_metrics(
+            records,
+            meta={
+                "data_source": "real",
+                "model": {"name": "fake-model"},
+                "retrieval": {"provider": "tavily", "kind": "cloud"},
+            },
+        )
+        self.assertEqual(metrics["decision_rule_version"], "legacy")
+        self.assertEqual(metrics["verdict_distribution"]["unknown"], 1)
+        self.assertEqual(metrics["decision_sufficiency_rate_ok_only"], 1.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = Path(tmp)
+            (runs_dir / "results.jsonl").write_text(
+                json.dumps(records[0], ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            (runs_dir / "metrics.json").write_text(
+                json.dumps(metrics, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            report = render_report(runs_dir)
+            self.assertIn("decision_rule_version=legacy", report)
+            self.assertIn("旧产物未记录", report)
+            self.assertIn("决策语义版本：legacy", report)
+
     def test_cli_sample_and_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
             eval_dir = _make_eval_dir(Path(tmp), _six_plus_ten_plus_one_specs())

@@ -263,6 +263,62 @@ class CIM1Test(unittest.TestCase):
                     (marker, module.ERRORS),
                 )
 
+    def test_validate_rejects_other_local_absolute_paths(self):
+        module = _load_validate_module()
+        schemas = {
+            "eval-summary": json.loads(
+                (ROOT / "schemas/eval-summary.schema.json").read_text()
+            ),
+            "semantic-annotation": json.loads(
+                (ROOT / "schemas/semantic-annotation.schema.json").read_text()
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = root / "reports/eval-summaries"
+            reports.mkdir(parents=True)
+            for bad_path in ["/home/alice/file", "/tmp/cache/x", "/private/var/x", "C:\\\\Users\\\\alice"]:
+                summary = _valid_summary()
+                summary["notes"] = [f"see {bad_path}"]
+                (reports / "summary.json").write_text(
+                    json.dumps(summary, ensure_ascii=False), encoding="utf-8"
+                )
+                module.CHECKS = 0
+                module.ERRORS.clear()
+                module._check_artifact_checks(root, schemas)
+                self.assertTrue(
+                    any(
+                        "local absolute path" in err
+                        for err in module.ERRORS
+                    ),
+                    (bad_path, module.ERRORS),
+                )
+            annotations = root / "eval/annotations"
+            annotations.mkdir(parents=True)
+            row = {
+                "schema_version": "0.3.0",
+                "eval_id": "20261218T000000Z",
+                "task_id": "task_001",
+                "claim_id": "c1",
+                "evidence_ref": "ev_1",
+                "claim_status": "supported",
+                "label": "support",
+                "note": "path /private/var/x",
+                "labeler": "owner",
+                "labeled_at": "2026-12-18",
+                "role": "primary",
+            }
+            (annotations / "20261218T000000Z.jsonl").write_text(
+                json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            module.CHECKS = 0
+            module.ERRORS.clear()
+            module._check_artifact_checks(root, schemas)
+            self.assertTrue(
+                any("local absolute path" in err for err in module.ERRORS),
+                module.ERRORS,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,7 @@ from .replay import (
     replay_verify,
 )
 from .routing import load_methods
-from .retention import auto_purge
+from .retention import auto_purge, cleanup_roots
 from .schema import SchemaError, Validator
 from .storage import utc_now
 
@@ -770,6 +770,15 @@ def compute_metrics(
     data_source = resolved_meta["data_source"]
     soft_budget = resolved_meta.get("latency_soft_budget_s", 90)
     hard_budget = resolved_meta.get("latency_hard_budget_s", 120)
+    has_decision_fields = any(
+        "decision_verdict" in record or "decision_sufficient" in record
+        for record in records
+    )
+    rule_version = (
+        DECISION_RULE_VERSION
+        if not records or has_decision_fields
+        else "legacy"
+    )
     base = {
         "tasks": total,
         "completed": 0,
@@ -781,7 +790,7 @@ def compute_metrics(
         "decision_sufficiency_rate": 0.0,
         "decision_sufficiency_rate_ok_only": 0.0,
         "decision_sufficiency_definition": DECISION_SUFFICIENCY_DEFINITION,
-        "decision_rule_version": DECISION_RULE_VERSION,
+        "decision_rule_version": rule_version,
         "verdict_distribution": {item: 0 for item in VERDICT_ORDER},
         "blocked_rate": 0.0,
         "partial_rate": 0.0,
@@ -1055,6 +1064,14 @@ def build_report_artifact(
     notes = {
         "decision_sufficiency_rate": DECISION_SUFFICIENCY_DEFINITION,
         "decision_semantics": (
+            (
+                "旧产物未记录 decision/verdict 字段（decision_rule_version=legacy）；"
+                "verdict 分布中的 unknown 表示未记录。"
+            )
+            if metrics.get("decision_rule_version") == "legacy"
+            else ""
+        )
+        + (
             "decision.rule_version=0.3.0：supported=支持；conflicting=证据反驳（可决策）；"
             "unsupported=不可决策；ok 当且仅当全部主张可决策且无阻断缺口；"
             "partial_categories 的 unresolved_conflict 仅表示证据内部冲突。"
@@ -1141,7 +1158,7 @@ def run_tasks(
     root = _eval_root(runs_dir)
     root.mkdir(parents=True, exist_ok=True)
     retention_stats = auto_purge(
-        [root, ROOT / "evals"],
+        cleanup_roots([root], ROOT),
         config.raw_retention_days,
     )
     config = Config.from_env(
@@ -1542,7 +1559,8 @@ def build_eval_summary(
         }
 
     notes = [
-        "decision_rule_version=0.3.0：supported=支持；conflicting=证据反驳（可决策）；"
+        f"decision_rule_version={effective.get('decision_rule_version', DECISION_RULE_VERSION)}："
+        "supported=支持；conflicting=证据反驳（可决策）；"
         "unsupported=不可决策；ok 当且仅当全部主张可决策且无阻断缺口。",
         (
             "semantic_support_rate 已由人工标注计算。"
@@ -1882,6 +1900,15 @@ def render_report(runs_dir: Path) -> str:
             "",
             f"- {config_line}",
             f"- 决策语义版本：{metrics.get('decision_rule_version', DECISION_RULE_VERSION)}",
+            *(
+                [
+                    "- 注意：旧产物未记录 `decision`/`decision_verdict` 字段"
+                    "（`decision_rule_version=legacy`）；verdict 分布中的 `unknown` 表示未记录，"
+                    "不代表全部无法判定。"
+                ]
+                if metrics.get("decision_rule_version") == "legacy"
+                else []
+            ),
             f"- 决策充分率口径：{DECISION_SUFFICIENCY_DEFINITION}",
             f"- 引用覆盖率口径：{CITATION_COVERAGE_NOTE}",
             "",

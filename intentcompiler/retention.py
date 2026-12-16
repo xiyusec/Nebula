@@ -52,6 +52,29 @@ def discover_runs(roots) -> tuple[list[Path], list[str]]:
     return runs, warnings
 
 
+def cleanup_roots(primary_roots, repo_root: Path) -> list[Path]:
+    """Return cleanup roots, adding repo evals only for in-repo runs dirs.
+
+    Tests and custom external runs directories must not touch the real
+    repository evals/ raw artifacts.
+    """
+    roots = [Path(primary).expanduser() for primary in primary_roots]
+    try:
+        repo_resolved = Path(repo_root).expanduser().resolve()
+        in_repo = any(
+            Path(primary).expanduser().resolve().is_relative_to(repo_resolved)
+            for primary in primary_roots
+        )
+    except OSError:
+        in_repo = False
+    if in_repo:
+        evals_root = Path(repo_root).expanduser() / "evals"
+        resolved = {root.resolve() for root in roots}
+        if evals_root.resolve() not in resolved:
+            roots.append(evals_root)
+    return roots
+
+
 def _iter_target_files(
     run_dir: Path, subdir: str, patterns: tuple[str, ...]
 ) -> list[Path]:
