@@ -19,6 +19,7 @@ v0.1 已打通**核验垂直链路**：
 - 搜索/抓取：Tavily（一个 Key 覆盖 search + extract）
 - UI：CLI
 - 其他意图类型暂未接入执行器；`run` 只接受 `verify` 类任务
+- 评测口径：v0.3 M1 终点语义（`decision.rule_version=0.3.0`）已实现：`conflicting` 表示证据反驳（可决策），`ok`=全部主张可决策且无阻断缺口；评估/报告/摘要/抽检/清理/CI/延迟预算见 [`docs/v0.3-m1.md`](docs/v0.3-m1.md)
 
 ## 快速开始
 
@@ -68,6 +69,8 @@ python3 -m intentcompiler run "睡眠不足会显著增加阿尔茨海默病风�
 --local-only               禁止云端调用（只能配合 mock）
 --max-cloud-calls 6        云端调用次数上限
 --max-cost 0.05            云端成本上限（美元）
+--soft-latency 90          软延迟预算（秒；超过后不再发起新 search/extract）
+--max-latency 120          硬延迟预算（秒；核验前剩余 <20s 时输出降级卡）
 --max-sources 4            最多抓取几个来源
 --yes                      高风险方法自动批准
 --json                     只输出结论卡 JSON
@@ -113,17 +116,23 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 │   ├── cache.py               # Provider 响应缓存 + CachedProvider
 │   ├── replay.py              # offline/verify/full 回放与 diff
 │   ├── eval.py                # 任务加载、批量运行、指标、报告
+│   ├── annotations.py         # C2 语义抽检抽样、标注校验与指标
+│   ├── retention.py           # raw/cache 保留期与安全清理
 │   ├── conclusion.py          # 共享结论组装与报告渲染
 │   └── pipeline/verify.py     # 核验垂直链路
-├── schemas/                   # 4 张契约卡 + 3 张 v0.2 运行 Schema
+├── schemas/                   # 契约卡 + v0.2/v0.3 运行/评测/标注/摘要 Schema
 ├── methods/seed/              # 30 张种子方法卡（JSONL）
 ├── capabilities/registry.json # 30 个能力
 ├── fixtures/mock/             # 离线搜索/抓取样例
 ├── examples/                  # 意图→证据→结论、清单、评测任务、diff 示例
-├── eval/tasks/                # 20 条 dev 评测任务（脱敏）
+├── eval/tasks/                # 冻结的 dev20 + 草稿 holdout12 + strata.json
+├── eval/annotations/          # C2 抽样清单（owner 标注后提交标注 JSONL）
+├── reports/eval-summaries/    # 脱敏入库评测摘要（raw/evals 不入库）
+├── .github/workflows/ci.yml   # 最小 CI：make test + make validate
 ├── tests/                     # 路由、预算、脱敏、端到端、回放、评测
 ├── scripts/validate.py        # 契约与治理校验
 ├── docs/agent-definition-card.md
+├── docs/v0.3-m1.md            # M1 实现/验收/偏离记录
 └── runs/                      # 运行产物（gitignore）
 ```
 
@@ -154,8 +163,8 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 69 项，离线，不需要 Ollama/Tavily
-python3 scripts/validate.py                # 54 项：契约、示例、评测任务、30 张卡、交叉引用
+python3 -m unittest discover -s tests -v   # 119 项，离线，不需要 Ollama/Tavily
+python3 scripts/validate.py                # 68 项：Schema、任务冻结/holdout/strata、摘要、标注、30 张卡等
 ```
 
 端到端测试用 `FakeLLM` 注入确定性的意图与核验结果，用 `fixtures/mock` 模拟搜索/抓取，验证：
@@ -227,13 +236,14 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 
 口径定义：
 
-- `decision_sufficiency_rate`（ok-only）：仅结论 `status=ok` 记为决策充分；`partial` 记为不充分。同时给出 `partial_rate` 与 `ok/partial/blocked/needs_clarification/error` 状态分布。
+- `decision_sufficiency_rate`（ok-only）：`ok` = 全部主张可决策（`supported`/`conflicting`）且无阻断缺口；`partial/blocked/needs_clarification/error` 记为不充分。公式仍为 `ok / 已完成任务数`；报告同时给出 `verdict_distribution` 与 `partial_rate`。
+- 终点语义：`supported`=证据支持；`conflicting`=证据反驳（可决策的否定结论）；`unsupported`=不可决策。`partial_categories` 的 `unresolved_conflict` 仅表示证据内部冲突；模型草稿 caveat/来源缺失/`<2` 证据只进入 `advisories`，不再把 `ok` 误打成 `partial`。`decision` 字段带 `sufficient/verdict/rule_version/blocking_claim_ids/low_trust_downgraded`。
 - `results.jsonl` 的 `decision_score` 已弃用，仅为兼容旧消费方保留（`ok=3`，其余 `=0`）；决策充分率以 `decision_sufficiency_rate`（ok-only）为准。
 - `partial_breakdown`：按结论卡字段拆为 `evidence_irrelevant`（证据无关）、`evidence_insufficient`（证据不足）、`unresolved_conflict`（冲突未解），旧产物或模型未给出分类时单列 `unknown`；多标签计数。
 - `citation_coverage` 保留为**结构性指标**（检查 supported/conflicting 是否带 `evidence_refs`），不代表引用语义支持主张。
 - `semantic_support_rate` 在未做人工抽检前固定显示“未测（需人工抽检）”，不伪造数字。
 - 成本/延迟：每条任务记录 search/extract 调用次数、credits、工具层估算成本与墙钟时间；汇总平均单任务成本、平均 credits 与 P50/P95 延迟。mock 下 credits 如实为 0；真实 Provider 返回 `usage.credits` 时按返回值统计，否则按调用次数估算（search=1 / extract=1 credit）并注明口径。
-- C6 因果措辞边界（方案 A）：M0 的 C6 规则是**提示词层业务约束**（`VERIFY_SYSTEM` 规则 6），不是确定性运行时校验；结论组装/Schema 只做既有结构校验，不校验措辞，也不会拦截或降级模型输出的 `supported` 因果/绝对措辞主张；真实模型遵守度由 M1 C2 语义抽检与真实基线重跑核验。报告会附带非改变状态的 `c6_disclosure` 固定词表披露（见下“已知限制与 C6 披露”），规则全文/词表/限制见 [`docs/v0.2-design.md`](docs/v0.2-design.md) §11。
+- C6 因果措辞边界（方案 A / D6=A）：C6 规则是**提示词层业务约束**（`VERIFY_SYSTEM` 规则 6），不是确定性运行时校验；结论组装/Schema 不校验措辞，也不会拦截或降级模型输出的 `supported` 因果/绝对措辞主张；真实模型遵守度由 C2 语义抽检与真实基线重跑核验。M1 在结果/报告/摘要增加只诊断不改 status/verdict 的 `causal_wording_flagged` / `causal_wording_violation_count`，并在报告中区分“已知违规”与“词表边界需人工判定”；固定词表非穷尽（计数为下界）。规则全文/词表/否定边界/限制见 [`docs/v0.2-design.md`](docs/v0.2-design.md) §11。
 
 `eval/tasks/dev.jsonl` 已放 20 条脱敏 dev 任务。
 
@@ -260,6 +270,31 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 - 已知违反 C6 提示词层规则但被模型标为 `supported` 的主张：`task_001`「睡眠不足会显著增加阿尔茨海默病风险」（任务 `partial`）、`task_007`「久坐会显著增加全因死亡率」（任务 `ok`，计入 3/20）、`task_015`「长时间加班会降低人均产出」（任务 `ok`，计入 3/20）。
 - 按报告固定诊断词表另列边界匹配：`task_002`「每天喝八杯水能预防肾结石」（`ok`）、`task_008`「接种流感疫苗能降低心肌梗死风险」（`partial`）、`task_010`「SSD剩余空间过少会导致写入寿命下降」（`partial`）；这些为疑似措辞匹配，需人工/C2 判定。
 - M0 **未做运行时确定性降级**，也不改写 status/ok-only/partial 构成；`report.md` 的“C6 因果措辞披露”章节与 `report.json.c6_disclosure` 列出上述匹配但不改指标。真实模型遵守度由 M1 C2 强制抽检（被标记且带引用任务优先纳入）与真实基线重跑核验，必要时再按 owner 决策收严。
+
+## v0.3 M1：终点语义、抽检、holdout、清理、CI 与延迟（已实现）
+
+完整设计与验收记录见 [`docs/v0.3-m1.md`](docs/v0.3-m1.md)。要点：
+
+- **真实基线**（dev20，`evals/20261216T132801Z/`）：20/20 完成、0 error；**ok-only 75.0%（15/20）**（基线 15.0%，目标 ≥40%）；partial 25.0%（5/20 均为 evidence_insufficient）；verdict supported=4/refuted=11/insufficient=5；credits 120（6.0/任务）、成本 $0.0132/任务、P50/P95=41.812s/61.021s；verify 一致率 95.0%/置信度差 0.042；offline replay 20/20；C6 诊断 flagged tasks=`task_007`、`task_015`（只诊断）。
+- **holdout guardrail**（`evals/20261216T134615Z/`，D4 非阻断）：12/12 完成、0 error；ok-only 91.7%（11/12），与 dev 差距 16.7pp ≤20pp；标签为草稿、待 owner 确认。
+- **C2 抽检**：`eval sample <eval_dir> --n 10 --seed 42 --out <sheet.jsonl>` 生成分层+强制纳入 C6 flagged 任务的工作表；`eval report <eval_dir> --annotations <file>` 回写 `semantic_support_rate` 等指标；**未获 owner/测试工程师标注前保持“未测（需人工抽检）”**。本次 dev 抽样清单：`eval/annotations/20261216T132801Z.sample-manifest.json`（10 条任务、25 引用对；forced task_015/task_007）。
+- **摘要入库**：`eval summary <eval_dir> [--annotations ...] --out reports/eval-summaries/<eval_id>.json`；dev/holdout 两份摘要已入库并通过 `validate.py` 校验（脱敏，无 raw/URL/Key/绝对路径）。
+- **保留期清理**：`IC_RAW_RETENTION_DAYS=14`（0 关闭），`run`/`eval run` 抓取前自动清过期 `raw/*.txt`；`python3 -m intentcompiler cleanup [--root ...] [--include-cache] [--apply] [--json]` 默认 dry-run；不删核心产物；清 raw 后 `replay offline` 仍可用。
+- **延迟预算（D2 owner 覆盖）**：软 90s / 硬 120s；verify 解码上限 768（其余 2048）；超软预算停止新增 search/extract，核验前剩余 <20s 输出结构化降级卡（不再变成 error）；`verify_user.as_of` 日期化以稳定 replay prompt_hash。
+- **CI**：`.github/workflows/ci.yml` 在 push/PR 运行 `make test` + `make validate`（Python 3.12，无 secrets/网络模型）；`make ci` 可本地复现。
+- **测试/校验**：`make test` 119 tests OK；`make validate` 68 checks / 0 errors。
+
+### M1 新增/变更命令速查
+
+```bash
+python3 -m intentcompiler eval sample evals/<id> --n 10 --seed 42 --out evals/<id>/annotations/sheet.jsonl
+python3 -m intentcompiler eval report evals/<id> --annotations eval/annotations/<id>.jsonl
+python3 -m intentcompiler eval summary evals/<id> [--annotations eval/annotations/<id>.jsonl] \
+  --out reports/eval-summaries/<id>.json
+python3 -m intentcompiler cleanup --dry-run --json
+python3 -m intentcompiler cleanup --root <dir> --raw-older-than-days 14 --apply --json
+python3 -m intentcompiler eval run eval/tasks/holdout.jsonl --replay-mode verify   # 代码冻结后只跑一次
+```
 
 其他候选方向（通用 `MethodRunner`、FTS5 + 向量检索、`m_draft` / `m_citation` 写作链）留到 v0.3+。
 

@@ -1,0 +1,408 @@
+{
+  "schema_version": "0.3.0",
+  "eval_id": "20261216T132801Z",
+  "created_at": "2026-12-16T13:54:55Z",
+  "decision_rule_version": "0.3.0",
+  "data_source": "real",
+  "model": {
+    "name": "qwen3.5:4b",
+    "temperature": 0.0,
+    "seed": 42,
+    "think": false,
+    "num_ctx": 16384,
+    "num_predict": 2048
+  },
+  "retrieval": {
+    "provider": "tavily",
+    "kind": "cloud",
+    "cache_mode": "record",
+    "max_sources": 4,
+    "replay_mode": "verify",
+    "max_cloud_calls": 6,
+    "max_cost_usd": 0.05
+  },
+  "code": {
+    "git_commit": "d681b795014c140275bf5fd1872e3d149089f5a5",
+    "dirty": false
+  },
+  "tasks": 20,
+  "completed": 20,
+  "errors": 0,
+  "metrics": {
+    "decision_rule_version": "0.3.0",
+    "decision_sufficiency_rate": 0.75,
+    "decision_sufficiency_rate_ok_only": 0.75,
+    "decision_sufficiency_definition": "ok-only：ok = 全部主张可决策（supported/conflicting）且无阻断缺口；partial/blocked/needs_clarification/error 记为不充分",
+    "partial_rate": 0.25,
+    "partial_breakdown": {
+      "evidence_irrelevant": 0,
+      "evidence_insufficient": 5,
+      "unresolved_conflict": 0,
+      "unknown": 0
+    },
+    "partial_breakdown_rates": {
+      "evidence_irrelevant": 0.0,
+      "evidence_insufficient": 1.0,
+      "unresolved_conflict": 0.0,
+      "unknown": 0.0
+    },
+    "verdict_distribution": {
+      "supported": 4,
+      "refuted": 11,
+      "mixed": 0,
+      "insufficient": 5,
+      "unresolved_conflict": 0,
+      "evidence_irrelevant": 0,
+      "low_trust_only": 0,
+      "undetermined": 0,
+      "blocked": 0,
+      "unknown": 0
+    },
+    "citation_coverage": 1.0,
+    "citation_coverage_kind": "structural",
+    "semantic_support_rate": null,
+    "semantic_support_status": "not_measured",
+    "semantic_support_note": "未测（需人工抽检）",
+    "semantic_support_pairs": 0,
+    "semantic_support_tasks": 0,
+    "semantic_support_partial_rate": null,
+    "semantic_support_wrong_status_rate": null,
+    "semantic_support_agreement": null,
+    "low_trust_downgrade_rate": 0.0,
+    "p50_latency_s": 41.812,
+    "p95_latency_s": 61.021,
+    "degraded_rate": 0.0,
+    "latency_soft_budget_s": 90,
+    "latency_hard_budget_s": 120,
+    "latency_over_hard_budget_count": 0,
+    "total_credits": 120.0,
+    "avg_credits_per_task": 6.0,
+    "avg_cost_usd": 0.0132,
+    "credits_source": "estimated_from_calls",
+    "failure_counts": {
+      "partial": 5,
+      "verify_confidence_drift": 2,
+      "verify_status_changed": 1
+    },
+    "split_metrics": {
+      "dev": {
+        "tasks": 20,
+        "completed": 20,
+        "errors": 0,
+        "decision_sufficiency_rate": 0.75,
+        "partial_rate": 0.25,
+        "verdict_distribution": {
+          "supported": 4,
+          "refuted": 11,
+          "mixed": 0,
+          "insufficient": 5,
+          "unresolved_conflict": 0,
+          "evidence_irrelevant": 0,
+          "low_trust_only": 0,
+          "undetermined": 0,
+          "blocked": 0,
+          "unknown": 0
+        },
+        "semantic_support_rate": null
+      }
+    },
+    "causal_wording_violation_count": 2,
+    "causal_wording_flagged_tasks": [
+      "task_007",
+      "task_015"
+    ]
+  },
+  "task_summaries": [
+    {
+      "task_id": "task_001",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.6,
+      "elapsed_s": 37.917,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_002",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.6,
+      "elapsed_s": 56.751,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_003",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.9,
+      "elapsed_s": 41.992,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_004",
+      "split": "dev",
+      "status": "partial",
+      "conclusion_status": "partial",
+      "decision_verdict": "insufficient",
+      "partial_categories": [
+        "evidence_insufficient"
+      ],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.3,
+      "elapsed_s": 49.556,
+      "credits": 6.0,
+      "failure_kinds": [
+        "partial"
+      ]
+    },
+    {
+      "task_id": "task_005",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.8,
+      "elapsed_s": 39.947,
+      "credits": 6.0,
+      "failure_kinds": [
+        "verify_confidence_drift"
+      ]
+    },
+    {
+      "task_id": "task_006",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.9,
+      "elapsed_s": 52.521,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_007",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "supported",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.8,
+      "elapsed_s": 34.436,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_008",
+      "split": "dev",
+      "status": "partial",
+      "conclusion_status": "partial",
+      "decision_verdict": "insufficient",
+      "partial_categories": [
+        "evidence_insufficient"
+      ],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.3,
+      "elapsed_s": 40.307,
+      "credits": 6.0,
+      "failure_kinds": [
+        "partial"
+      ]
+    },
+    {
+      "task_id": "task_009",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "supported",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.6,
+      "elapsed_s": 60.605,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_010",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "supported",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.85,
+      "elapsed_s": 69.25,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_011",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.9,
+      "elapsed_s": 24.691,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_012",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.9,
+      "elapsed_s": 61.021,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_013",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.9,
+      "elapsed_s": 58.481,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_014",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.8,
+      "elapsed_s": 34.969,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_015",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "supported",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.8,
+      "elapsed_s": 34.668,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_016",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.9,
+      "elapsed_s": 30.445,
+      "credits": 6.0,
+      "failure_kinds": []
+    },
+    {
+      "task_id": "task_017",
+      "split": "dev",
+      "status": "partial",
+      "conclusion_status": "partial",
+      "decision_verdict": "insufficient",
+      "partial_categories": [
+        "evidence_insufficient"
+      ],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.1,
+      "elapsed_s": 49.202,
+      "credits": 6.0,
+      "failure_kinds": [
+        "partial"
+      ]
+    },
+    {
+      "task_id": "task_018",
+      "split": "dev",
+      "status": "partial",
+      "conclusion_status": "partial",
+      "decision_verdict": "insufficient",
+      "partial_categories": [
+        "evidence_insufficient"
+      ],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.1,
+      "elapsed_s": 44.056,
+      "credits": 6.0,
+      "failure_kinds": [
+        "partial"
+      ]
+    },
+    {
+      "task_id": "task_019",
+      "split": "dev",
+      "status": "partial",
+      "conclusion_status": "partial",
+      "decision_verdict": "insufficient",
+      "partial_categories": [
+        "evidence_insufficient"
+      ],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.1,
+      "elapsed_s": 31.82,
+      "credits": 6.0,
+      "failure_kinds": [
+        "partial",
+        "verify_status_changed",
+        "verify_confidence_drift"
+      ]
+    },
+    {
+      "task_id": "task_020",
+      "split": "dev",
+      "status": "ok",
+      "conclusion_status": "ok",
+      "decision_verdict": "refuted",
+      "partial_categories": [],
+      "citation_coverage": 1.0,
+      "confidence_overall": 0.9,
+      "elapsed_s": 41.812,
+      "credits": 6.0,
+      "failure_kinds": []
+    }
+  ],
+  "annotations": null,
+  "notes": [
+    "decision_rule_version=0.3.0：supported=支持；conflicting=证据反驳（可决策）；unsupported=不可决策；ok 当且仅当全部主张可决策且无阻断缺口。",
+    "semantic_support_rate 未测（需人工抽检）；未标注前不伪造数值。",
+    "C6 D6=A：causal_wording_flagged 仅诊断 supported 主张的疑似因果/绝对措辞，不改变 status/verdict；固定词表非穷尽，计数为下界。",
+    "holdout guardrail 非阻断（D4）：目标 ok-only ≥30% 或与 dev 差距 ≤20pp。"
+  ]
+}
