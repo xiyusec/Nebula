@@ -58,8 +58,11 @@ class EvalTasksM1Test(unittest.TestCase):
             self.assertEqual(task["split"], "holdout")
             self.assertIn("stratum", task)
             self.assertIn("topic_domain", task)
-            self.assertEqual(task["labeler"], "待owner确认")
-            self.assertIn("待 owner 确认", task["notes"])
+            self.assertEqual(task["labeler"], "xy")
+            self.assertEqual(task["labeled_at"], "2026-12-16")
+            self.assertIn("owner 已确认标签", task["notes"])
+            for draft_word in ("待owner确认", "待 owner 确认", "草稿"):
+                self.assertNotIn(draft_word, task["notes"])
         strata_counts = {}
         domain_counts = {}
         for task in self.holdout_tasks:
@@ -80,6 +83,24 @@ class EvalTasksM1Test(unittest.TestCase):
         self.assertFalse(dev_intents & holdout_intents)
         all_ids = [task["task_id"] for task in self.dev_tasks + self.holdout_tasks]
         self.assertEqual(len(all_ids), len(set(all_ids)))
+
+    def test_holdout_owner_confirmed_guardrail_mismatches(self):
+        mismatches = {
+            "task_h01_health_supported": ("supported", "refuted"),
+            "task_h02_health_insufficient": ("insufficient", "mixed"),
+            "task_h07_env_mixed": ("mixed", "refuted"),
+            "task_h10_econ_mixed": ("mixed", "refuted"),
+            "task_h12_daily_insufficient": ("insufficient", "refuted"),
+        }
+        tasks = {task["task_id"]: task for task in self.holdout_tasks}
+        for task_id, (stratum, actual) in mismatches.items():
+            task = tasks[task_id]
+            self.assertEqual(task["stratum"], stratum, task_id)
+            self.assertIn("非阻断 guardrail", task["notes"], task_id)
+            self.assertIn(f"{stratum}→{actual}", task["notes"], task_id)
+        for task_id, task in tasks.items():
+            if task_id not in mismatches:
+                self.assertNotIn("非阻断 guardrail", task["notes"], task_id)
 
     def test_strata_map_covers_all_tasks(self):
         all_tasks = {

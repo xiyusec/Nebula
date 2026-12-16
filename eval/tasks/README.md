@@ -5,7 +5,7 @@
 当前任务集：
 
 - `dev.jsonl`（20 条脱敏核验任务）：**逐字节冻结**，主验收与历史对比只用这 20 条；sha256 锁定在 `strata.json`，`validate.py` 会拦截任何改动。
-- `holdout.jsonl`（12 条）：4 层（`supported`/`refuted`/`insufficient`/`mixed`）× 3 条、6 领域 × 2 条；主题与 dev 20 条不重复。**标签为草稿，待 owner 确认**（`labeler="待owner确认"`、`notes` 标注），代码冻结后只跑一次，作为非阻断 guardrail。
+- `holdout.jsonl`（12 条）：4 层（`supported`/`refuted`/`insufficient`/`mixed`）× 3 条、6 领域 × 2 条；主题与 dev 20 条不重复。标签已由 owner 按草稿标签确认写回（`labeler="xy"`、`labeled_at="2026-12-16"`）；5 条草稿 stratum 与实际运行 verdict 不一致（h01/h02/h07/h10/h12）按 owner 决定保留并列为非阻断 guardrail 说明。代码冻结后只跑一次，作为非阻断 guardrail；仅标签/notes 更新无需重跑。
 - `strata.json`：分层 sidecar（schema 0.3.0），记录 `dev_sha256` 与 dev+holdout 每条任务的 `split`/`stratum`/`topic_domain`。
 
 ## 字段
