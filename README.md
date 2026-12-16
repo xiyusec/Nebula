@@ -154,7 +154,7 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 63 项，离线，不需要 Ollama/Tavily
+python3 -m unittest discover -s tests -v   # 67 项，离线，不需要 Ollama/Tavily
 python3 scripts/validate.py                # 54 项：契约、示例、评测任务、30 张卡、交叉引用
 ```
 
@@ -228,6 +228,7 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 口径定义：
 
 - `decision_sufficiency_rate`（ok-only）：仅结论 `status=ok` 记为决策充分；`partial` 记为不充分。同时给出 `partial_rate` 与 `ok/partial/blocked/needs_clarification/error` 状态分布。
+- `results.jsonl` 的 `decision_score` 已弃用，仅为兼容旧消费方保留（`ok=3`，其余 `=0`）；决策充分率以 `decision_sufficiency_rate`（ok-only）为准。
 - `partial_breakdown`：按结论卡字段拆为 `evidence_irrelevant`（证据无关）、`evidence_insufficient`（证据不足）、`unresolved_conflict`（冲突未解），旧产物或模型未给出分类时单列 `unknown`；多标签计数。
 - `citation_coverage` 保留为**结构性指标**（检查 supported/conflicting 是否带 `evidence_refs`），不代表引用语义支持主张。
 - `semantic_support_rate` 在未做人工抽检前固定显示“未测（需人工抽检）”，不伪造数字。

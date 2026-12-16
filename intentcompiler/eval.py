@@ -10,7 +10,7 @@ from pathlib import Path
 from .conclusion import GAP_CATEGORIES, classify_partial_categories
 from .config import ROOT, Config
 from .manifest import read_manifest
-from .pipeline.verify import RunOptions, VerifyPipeline
+from .pipeline.verify import RunOptions, VerifyPipeline, summarize_usage
 from .replay import (
     ReplayError,
     diff_runs,
@@ -184,28 +184,46 @@ def _usage_from_run(
             "credits": 0.0,
             "credits_source": "mock_zero",
         }
-    credits = round(
-        sum(float(item.get("credits") or 0.0) for item in calls), 6
-    )
-    sources = {
-        item.get("credits_source")
-        for item in calls
-        if item.get("credits_source")
-    }
-    if calls and sources == {"provider_reported"}:
-        source = "provider_reported"
-    elif "provider_reported" in sources:
-        source = "mixed"
-    elif calls:
-        source = "estimated_from_calls"
-    else:
-        source = "not_billed"
+    if calls and not any(item.get("credits_source") for item in calls):
+        # Legacy evidence without credits metadata: do not claim
+        # estimated_from_calls while reporting 0 credits.
+        return {
+            "search_calls": search_calls,
+            "extract_calls": extract_calls,
+            "credits": round(
+                sum(float(item.get("credits") or 0.0) for item in calls), 6
+            ),
+            "credits_source": "unknown",
+        }
+    summary = summarize_usage(calls, provider_kind)
     return {
         "search_calls": search_calls,
         "extract_calls": extract_calls,
-        "credits": credits,
-        "credits_source": source,
+        "credits": summary["credits"],
+        "credits_source": summary["credits_source"],
     }
+
+
+def _apply_manifest_fields(
+    record: dict, task: dict, manifest: dict | None
+) -> None:
+    if not manifest:
+        return
+    record["routing_top3"] = _routing_top3(manifest)
+    record["routing_hit"] = bool(
+        set(task["expected_methods_top3"]) & set(record["routing_top3"])
+    )
+    budget = manifest.get("budget", {})
+    record["cost_usd"] = float(budget.get("used_cost_usd", 0.0))
+    record["elapsed_s"] = float(budget.get("elapsed_s", 0.0))
+    provider_info = manifest.get("provider") or {}
+    provider_kind = provider_info.get("kind") or record.get("provider_kind")
+    record["provider_kind"] = provider_kind
+    record["provider_name"] = provider_info.get("name") or record.get("provider_name")
+    record["data_source"] = "mock" if provider_kind == "mock" else "real"
+    models = manifest.get("models") or []
+    if models and models[0].get("name"):
+        record["model"] = models[0]["name"]
 
 
 def classify_failures(record: dict) -> list[str]:
@@ -304,6 +322,20 @@ def _run_one(
         result = pipeline.run(task["raw_intent"], options)
     except Exception as exc:  # keep the batch going; record the failure
         record["error"] = f"{type(exc).__name__}: {exc}"
+        exc_run_dir = getattr(exc, "run_dir", None)
+        if exc_run_dir is not None:
+            record["run_dir"] = str(exc_run_dir)
+            manifest = None
+            try:
+                manifest = read_manifest(Path(exc_run_dir))
+            except (FileNotFoundError, OSError, json.JSONDecodeError):
+                manifest = None
+            _apply_manifest_fields(record, task, manifest)
+            record.update(
+                _usage_from_run(
+                    Path(exc_run_dir), manifest, record["provider_kind"]
+                )
+            )
         record["failure_kinds"] = classify_failures(record)
         return record
 
@@ -322,29 +354,16 @@ def _run_one(
             if not categories:
                 categories = classify_partial_categories(result.conclusion)
             record["partial_categories"] = list(categories)
-        score = {"ok": 3, "partial": 2, "blocked": 0}.get(conclusion_status, 0)
+        # Deprecated legacy field: align with ok-only decision sufficiency.
+        score = 3 if conclusion_status == "ok" else 0
         record["decision_score"] = score
 
     manifest = None
     try:
         manifest = read_manifest(result.run_dir)
-        record["routing_top3"] = _routing_top3(manifest)
-        record["routing_hit"] = bool(
-            set(task["expected_methods_top3"]) & set(record["routing_top3"])
-        )
-        budget = manifest.get("budget", {})
-        record["cost_usd"] = float(budget.get("used_cost_usd", 0.0))
-        record["elapsed_s"] = float(budget.get("elapsed_s", 0.0))
-        provider_info = manifest.get("provider") or {}
-        provider_kind = provider_info.get("kind") or provider_kind
-        record["provider_kind"] = provider_kind
-        record["provider_name"] = provider_info.get("name") or record["provider_name"]
-        record["data_source"] = "mock" if provider_kind == "mock" else "real"
-        models = manifest.get("models") or []
-        if models and models[0].get("name"):
-            record["model"] = models[0]["name"]
-    except (FileNotFoundError, json.JSONDecodeError):
-        pass
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        manifest = None
+    _apply_manifest_fields(record, task, manifest)
     record.update(
         _usage_from_run(result.run_dir, manifest, record["provider_kind"])
     )
@@ -698,9 +717,26 @@ def compute_metrics(records: list[dict], meta: dict | None = None) -> dict:
 
 def build_report_artifact(metrics: dict) -> dict:
     """Structured JSON report artifact with pipeline/quality/cost sections."""
+    data_source = metrics.get("data_source")
+    notes = {
+        "decision_sufficiency_rate": DECISION_SUFFICIENCY_DEFINITION,
+        "partial_breakdown": PARTIAL_BREAKDOWN_NOTE,
+        "citation_coverage": CITATION_COVERAGE_NOTE,
+        "semantic_support_rate": SEMANTIC_SUPPORT_NOTE,
+        "credits": metrics.get("credits_note"),
+        "decision_score": (
+            "已弃用：仅 ok 记 3，其余记 0；决策充分率以 "
+            "decision_sufficiency_rate_ok_only 为准"
+        ),
+    }
+    if data_source == "mock":
+        notes["data_source_warning"] = (
+            "mock 运行：离线样例检索，不是真实 Tavily 基线；"
+            "质量指标仅用于验证评测链路，不得作为真实基线或达标依据。"
+        )
     return {
         "schema_version": "0.3.0",
-        "data_source": metrics.get("data_source"),
+        "data_source": data_source,
         "model": metrics.get("model"),
         "retrieval": metrics.get("retrieval"),
         "status_distribution": metrics.get("status_distribution"),
@@ -708,13 +744,7 @@ def build_report_artifact(metrics: dict) -> dict:
         "partial_breakdown_rates": metrics.get("partial_breakdown_rates"),
         "failure_counts": metrics.get("failure_counts"),
         "sections": metrics.get("sections"),
-        "notes": {
-            "decision_sufficiency_rate": DECISION_SUFFICIENCY_DEFINITION,
-            "partial_breakdown": PARTIAL_BREAKDOWN_NOTE,
-            "citation_coverage": CITATION_COVERAGE_NOTE,
-            "semantic_support_rate": SEMANTIC_SUPPORT_NOTE,
-            "credits": metrics.get("credits_note"),
-        },
+        "notes": notes,
     }
 
 
@@ -1259,10 +1289,14 @@ def render_report(runs_dir: Path) -> str:
         )
     if metrics.get("errors"):
         lines.append(f"- 有 {metrics['errors']} 条任务报错，需逐条排查。")
-    lines.extend(
-        [
-            "- v0.3 建议：先完成真实 Tavily 基线与人工语义抽检，再考虑扩大垂直链路。",
-            "",
-        ]
-    )
+    if data_source == "real":
+        advice = (
+            "- v0.3 建议：基于本轮真实基线瓶颈（见 partial 构成）与人工语义抽检结果，"
+            "确定 v0.3 M1 改进项。"
+        )
+    else:
+        advice = (
+            "- v0.3 建议：先完成真实 Tavily 基线与人工语义抽检，再考虑扩大垂直链路。"
+        )
+    lines.extend([advice, ""])
     return "\n".join(lines)

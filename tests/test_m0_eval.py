@@ -16,6 +16,7 @@ from intentcompiler.conclusion import (
 )
 from intentcompiler.config import ROOT, Config
 from intentcompiler.eval import (
+    _usage_from_run,
     compute_metrics,
     load_tasks,
     render_cli_summary,
@@ -24,6 +25,7 @@ from intentcompiler.eval import (
 )
 from intentcompiler.manifest import build_manifest, read_manifest
 from intentcompiler.pipeline.verify import RunOptions, VerifyPipeline
+from intentcompiler.prompts import VERIFY_SCHEMA, VERIFY_SYSTEM
 from intentcompiler.providers import (
     MissingApiKeyError,
     MockProvider,
@@ -245,6 +247,30 @@ class PartialClassificationTest(unittest.TestCase):
             )
             Validator(self.schema).validate(result.conclusion)
 
+    def test_verify_schema_accepts_empty_gap_category(self):
+        payload = {
+            "conclusion": "现有证据不足",
+            "claims": [
+                {
+                    "text": "现有证据不足",
+                    "status": "unsupported",
+                    "confidence": 0.1,
+                    "evidence_refs": [],
+                    "gap_reason": "现有证据不足",
+                    "gap_category": "",
+                }
+            ],
+            "overall_confidence": 0.1,
+            "confidence_basis": "证据不足",
+            "gaps": [],
+        }
+        Validator(VERIFY_SCHEMA).validate(payload)
+
+    def test_verify_prompt_states_observational_causality_rule(self):
+        self.assertIn("观察性证据只能支持“相关”，不能支持“因果”", VERIFY_SYSTEM)
+        self.assertIn("导致 / 会显著增加 / 一定 / 必然", VERIFY_SYSTEM)
+        self.assertIn("禁止标 supported", VERIFY_SYSTEM)
+
 
 class EvalMetricsM0Test(unittest.TestCase):
     def test_twenty_mock_tasks_partial_and_ok_only_zero(self):
@@ -297,6 +323,7 @@ class EvalMetricsM0Test(unittest.TestCase):
                 self.assertGreaterEqual(record["extract_calls"], 1)
                 self.assertEqual(record["credits"], 0.0)
                 self.assertEqual(record["credits_source"], "mock_zero")
+                self.assertEqual(record["decision_score"], 0)
                 self.assertIn("elapsed_s", record)
                 self.assertTrue(record["partial_categories"])
 
@@ -330,6 +357,9 @@ class EvalMetricsM0Test(unittest.TestCase):
             self.assertIn("quality", report_json["sections"])
             self.assertIn("cost_latency", report_json["sections"])
             self.assertIn("semantic_support_rate", report_json["notes"])
+            self.assertIn("data_source_warning", report_json["notes"])
+            self.assertIn("mock 运行", report_json["notes"]["data_source_warning"])
+            self.assertIn("decision_score", report_json["notes"])
 
     def test_ok_only_definition_cost_and_latency_aggregation(self):
         records = [
@@ -524,6 +554,168 @@ class EvalMetricsM0Test(unittest.TestCase):
             self.assertIn("data_source = real", report)
             self.assertIn("未测（需人工抽检）", report)
             self.assertNotIn("mock 运行", report)
+            self.assertNotIn("先完成真实 Tavily 基线", report)
+            self.assertIn("本轮真实基线", report)
+
+
+class ErrorPathUsageTest(unittest.TestCase):
+    def test_error_after_tool_calls_keeps_usage_budget_and_run_dir(self):
+        class FakeCloudProvider(MockProvider):
+            name = "fake-tavily"
+            kind = "cloud"
+            cost_per_search = 0.004
+            cost_per_extract = 0.001
+
+            def search(self, query, max_results=5):
+                results = super().search(query, max_results)
+                self.last_usage = {
+                    "credits": 1.0,
+                    "source": "estimated_from_calls",
+                    "raw_usage": None,
+                }
+                return results
+
+            def extract(self, urls, titles=None):
+                pages = super().extract(urls, titles)
+                self.last_usage = {
+                    "credits": 1.0,
+                    "source": "estimated_from_calls",
+                    "raw_usage": None,
+                }
+                return pages
+
+        class FailingVerifyLLM(FakeLLM):
+            def json_call(
+                self,
+                *,
+                system,
+                user,
+                schema,
+                validate=None,
+                retries=0,
+                **kwargs,
+            ):
+                if "overall_confidence" in schema.get("properties", {}):
+                    raise RuntimeError("verify boom")
+                return super().json_call(
+                    system=system,
+                    user=user,
+                    schema=schema,
+                    validate=validate,
+                    retries=retries,
+                    **kwargs,
+                )
+
+        task = {
+            "task_id": "task_error",
+            "split": "dev",
+            "raw_intent": "核实睡眠不足是否会显著增加阿尔茨海默病风险",
+            "expected_intent_type": "verify",
+            "expected_methods_top3": ["m_claim_verify"],
+            "labeler": "tester",
+            "labeled_at": "2026-12-16",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            eval_dir = tmp_path / "eval"
+            summary = run_tasks(
+                [task],
+                llm=FailingVerifyLLM(),
+                provider=FakeCloudProvider(ROOT / "fixtures/mock"),
+                config=Config(model="fake-model", runs_dir=tmp_path / "runs"),
+                options=RunOptions(max_cloud_calls=6, max_sources=4),
+                runs_dir=eval_dir,
+            )
+            record = summary["records"][0]
+            self.assertEqual(summary["errors"], 1)
+            self.assertEqual(record["status"], "error")
+            self.assertIn("RuntimeError: verify boom", record["error"])
+            self.assertEqual(record["failure_kinds"], ["error"])
+            self.assertIsNotNone(record["run_dir"])
+            run_dir = Path(record["run_dir"])
+            self.assertTrue((run_dir / "run.json").exists())
+            manifest = read_manifest(run_dir)
+            self.assertEqual(manifest["status"], "error")
+            self.assertEqual(
+                record["search_calls"], manifest["usage"]["search_calls"]
+            )
+            self.assertGreaterEqual(record["search_calls"], 1)
+            self.assertGreaterEqual(record["extract_calls"], 1)
+            self.assertGreater(record["credits"], 0.0)
+            self.assertEqual(record["credits_source"], "estimated_from_calls")
+            self.assertGreater(record["cost_usd"], 0.0)
+            self.assertAlmostEqual(
+                record["cost_usd"],
+                manifest["budget"]["used_cost_usd"],
+                places=6,
+            )
+            self.assertGreater(record["elapsed_s"], 0.0)
+            self.assertEqual(record["routing_top3"][0], "m_claim_verify")
+            self.assertEqual(record["data_source"], "real")
+            results = [
+                json.loads(line)
+                for line in (eval_dir / "results.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["run_dir"], record["run_dir"])
+            self.assertEqual(
+                results[0]["search_calls"], record["search_calls"]
+            )
+            self.assertEqual(results[0]["credits"], record["credits"])
+
+    def test_usage_from_run_fallback_matches_summarize_usage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            evidence_path = run_dir / "evidence.json"
+
+            evidence = {
+                "tool_calls": [
+                    {
+                        "capability": "web.search",
+                        "credits": 0.0,
+                        "credits_source": "not_billed",
+                    },
+                    {
+                        "capability": "web.fetch",
+                        "credits": 0.0,
+                        "credits_source": "not_billed",
+                    },
+                ]
+            }
+            evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+            usage = _usage_from_run(run_dir, None, "cloud")
+            self.assertEqual(usage["search_calls"], 1)
+            self.assertEqual(usage["extract_calls"], 1)
+            self.assertEqual(usage["credits_source"], "not_billed")
+
+            evidence["tool_calls"] = [
+                {
+                    "capability": "web.search",
+                    "credits": 2.0,
+                    "credits_source": "provider_reported",
+                },
+                {
+                    "capability": "web.fetch",
+                    "credits": 0.0,
+                    "credits_source": "not_billed",
+                },
+            ]
+            evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+            usage = _usage_from_run(run_dir, None, "cloud")
+            self.assertEqual(usage["credits_source"], "provider_reported")
+            self.assertEqual(usage["credits"], 2.0)
+
+            evidence["tool_calls"] = [
+                {"capability": "web.search"},
+                {"capability": "web.fetch"},
+            ]
+            evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+            usage = _usage_from_run(run_dir, None, "cloud")
+            self.assertEqual(usage["credits_source"], "unknown")
+            self.assertEqual(usage["credits"], 0.0)
 
 
 def _write_task(path: Path) -> None:

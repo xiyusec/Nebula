@@ -497,6 +497,10 @@ class VerifyPipeline:
             store.trace("error", type=type(exc).__name__, message=str(exc)[:500])
             self._flush_models(store, recorder)
             try:
+                setattr(exc, "run_dir", store.dir)
+            except (AttributeError, TypeError):
+                pass
+            try:
                 self._write_manifest(
                     store,
                     intent,
