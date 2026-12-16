@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intentcompiler.local/schemas/eval-strata.schema.json",
+  "title": "Eval Strata v0.3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "dev_sha256", "tasks"],
+  "properties": {
+    "schema_version": { "const": "0.3.0" },
+    "dev_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "tasks": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/entry" }
+    }
+  },
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["split", "stratum", "topic_domain"],
+      "properties": {
+        "split": { "enum": ["dev", "test", "holdout"] },
+        "stratum": {
+          "enum": ["supported", "refuted", "insufficient", "mixed"]
+        },
+        "topic_domain": {
+          "enum": [
+            "health",
+            "technology",
+            "law_policy",
+            "science_environment",
+            "economics_workplace",
+            "daily_life"
+          ]
+        }
+      }
+    }
+  }
+}

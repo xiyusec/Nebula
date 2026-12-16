@@ -8,7 +8,11 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .conclusion import GAP_CATEGORIES, classify_partial_categories
+from .conclusion import (
+    DECISION_RULE_VERSION,
+    GAP_CATEGORIES,
+    classify_partial_categories,
+)
 from .config import ROOT, Config
 from .manifest import read_manifest
 from .pipeline.verify import RunOptions, VerifyPipeline, summarize_usage
@@ -21,7 +25,9 @@ from .replay import (
     replay_verify,
 )
 from .routing import load_methods
+from .retention import auto_purge
 from .schema import SchemaError, Validator
+from .storage import utc_now
 
 TASK_SCHEMA = "eval-task"
 DEFAULT_EVAL_ROOT = ROOT / "evals"
@@ -34,7 +40,8 @@ STATUS_ORDER = (
     "error",
 )
 DECISION_SUFFICIENCY_DEFINITION = (
-    "ok-only：仅 conclusion status=ok 记为决策充分；partial 记为不充分"
+    "ok-only：ok = 全部主张可决策（supported/conflicting）且无阻断缺口；"
+    "partial/blocked/needs_clarification/error 记为不充分"
 )
 CITATION_COVERAGE_NOTE = (
     "结构性指标：检查 supported/conflicting 主张是否带 evidence_refs，"
@@ -48,22 +55,62 @@ C6_DISCLOSURE_PATTERN_TEXT = (
 C6_DISCLOSURE_PATTERN = re.compile(C6_DISCLOSURE_PATTERN_TEXT)
 _C6_CLAUSE_BOUNDARY = re.compile(r"[，,。.；;：:！!？?\n]")
 _C6_NEGATION_OR_META = re.compile(
-    r"(?:不足以|无法|不能|尚未|缺乏|难以|未必|没有|并非|未证明|未证实|"
-    r"不支持|不构成|不会|不可|不完全)"
+    r"(?:不足以|无法|不能|尚未|缺乏|难以|未必|没有|并非|不是|并不是|"
+    r"并未|并无|未证明|未证实|不支持|不构成|不会|不可|不完全|不一定)"
 )
+C6_KNOWN_VIOLATION_TASKS = {"task_001", "task_007", "task_015"}
 C6_DISCLOSURE_NOTE = (
-    "C6 因果措辞规则在 M0 为提示词层业务约束（VERIFY_SYSTEM 规则 6），"
+    "C6 因果措辞规则在 M0/M1 D6=A 为提示词层业务约束（VERIFY_SYSTEM 规则 6），"
     "结论组装/Schema 只做既有结构校验，不校验措辞，也不做确定性运行时拦截或降级。"
     "本披露仅按固定词表对 supported 主张做诊断展示，不改变 status、"
     "decision_sufficiency_rate(ok-only)、partial_categories、credits 或延迟。"
-    "这些结果来自旧提示词层约束下的模型输出，真实模型遵守度由 M1 C2 语义抽检"
-    "与真实基线重跑核验/再收严。"
+    "固定词表非穷尽（如“能延长”未覆盖），披露计数为下界，需人工/C2 抽检覆盖；"
+    "已知违规（M0 基线的 task_001/task_007/task_015）与词表边界需人工判定项分开标注。"
+    "真实模型遵守度由 C2 语义抽检（强制纳入被标记且带引用任务）与真实基线重跑核验/再收严。"
 )
 PARTIAL_BREAKDOWN_NOTE = (
-    "多标签计数：一条 partial 任务可同时命中多类；分类来自结论卡 "
-    "claim.status / gap_category / partial_categories，"
+    "多标签计数：一条 partial 任务可同时命中多类；仅来自 unsupported 主张的 "
+    "gap_category / partial_categories；conflicting 表示证据反驳（可决策），"
+    "不再计入 unresolved_conflict；unresolved_conflict 仅表示证据内部冲突无法判定；"
     "旧产物无法归类的单列 unknown"
 )
+VERDICT_ORDER = (
+    "supported",
+    "refuted",
+    "mixed",
+    "insufficient",
+    "unresolved_conflict",
+    "evidence_irrelevant",
+    "low_trust_only",
+    "undetermined",
+    "blocked",
+    "unknown",
+)
+SEMANTIC_FIELDS = (
+    "semantic_support_rate",
+    "semantic_support_status",
+    "semantic_support_note",
+    "semantic_support_pairs",
+    "semantic_support_tasks",
+    "semantic_support_partial_rate",
+    "semantic_support_wrong_status_rate",
+    "semantic_support_agreement",
+    "annotations_file",
+)
+
+
+def _semantic_defaults() -> dict:
+    return {
+        "semantic_support_rate": None,
+        "semantic_support_status": "not_measured",
+        "semantic_support_note": SEMANTIC_SUPPORT_NOTE,
+        "semantic_support_pairs": 0,
+        "semantic_support_tasks": 0,
+        "semantic_support_partial_rate": None,
+        "semantic_support_wrong_status_rate": None,
+        "semantic_support_agreement": None,
+        "annotations_file": None,
+    }
 _CREDITS_NOTES = {
     "mock_zero": "mock 检索下 credits 如实为 0",
     "provider_reported": "按 Provider 返回的 usage/credits 统计",
@@ -147,10 +194,39 @@ def _citation_coverage(conclusion: dict | None) -> float:
     return round(len(cited) / len(needing), 3)
 
 
-def _low_trust_downgraded(conclusion: dict | None) -> bool:
+def _low_trust_downgraded(
+    conclusion: dict | None, decision: dict | None = None
+) -> bool:
     if not conclusion:
         return False
+    if isinstance(decision, dict) and isinstance(
+        decision.get("low_trust_downgraded"), bool
+    ):
+        return bool(decision["low_trust_downgraded"])
+    for claim in conclusion.get("claims") or []:
+        adjustment = claim.get("confidence_adjustment")
+        if isinstance(adjustment, dict) and adjustment.get("reason") == "low_trust_only":
+            return True
     return any("低可信来源" in gap for gap in conclusion.get("gaps", []))
+
+
+def _record_low_trust_downgraded(record: dict) -> bool:
+    if isinstance(record.get("low_trust_downgraded"), bool):
+        return bool(record["low_trust_downgraded"])
+    if isinstance(record.get("low_trust_downgrade"), bool):
+        return bool(record["low_trust_downgrade"])
+    return any("低可信来源" in str(gap) for gap in record.get("gaps", []))
+
+
+def _causal_wording_flagged(conclusion: dict | None) -> bool:
+    if not conclusion:
+        return False
+    for claim in conclusion.get("claims") or []:
+        if claim.get("status") != "supported":
+            continue
+        if find_c6_causal_wording(str(claim.get("text") or "")):
+            return True
+    return False
 
 
 def _routing_top3(manifest: dict | None) -> list[str]:
@@ -180,7 +256,10 @@ def find_c6_causal_wording(text: str) -> list[str]:
         if not clause:
             continue
         for found in C6_DISCLOSURE_PATTERN.finditer(clause):
-            if _C6_NEGATION_OR_META.search(clause[: found.start()]):
+            prefix = clause[: found.start()]
+            if prefix and prefix[-1] in "不未无非":
+                continue
+            if _C6_NEGATION_OR_META.search(prefix):
                 continue
             token = found.group(0)
             if token not in matches:
@@ -217,6 +296,11 @@ def collect_c6_disclosure(records: list[dict]) -> dict:
                     "claim_text": claim.get("text"),
                     "evidence_refs": list(claim.get("evidence_refs") or []),
                     "matches": matches,
+                    "classification": (
+                        "known_violation"
+                        if record.get("task_id") in C6_KNOWN_VIOLATION_TASKS
+                        else "vocabulary_boundary_needs_review"
+                    ),
                 }
             )
     items.sort(
@@ -235,6 +319,20 @@ def collect_c6_disclosure(records: list[dict]) -> dict:
             if item.get("task_id") and item.get("task_status") == "ok"
         }
     )
+    known_tasks = sorted(
+        {
+            item["task_id"]
+            for item in items
+            if item.get("classification") == "known_violation"
+        }
+    )
+    boundary_tasks = sorted(
+        {
+            item["task_id"]
+            for item in items
+            if item.get("classification") == "vocabulary_boundary_needs_review"
+        }
+    )
     return {
         "rule_id": "c6_causal_wording_disclosure_v1",
         "enforced_at_runtime": False,
@@ -242,6 +340,8 @@ def collect_c6_disclosure(records: list[dict]) -> dict:
         "flagged_count": len(items),
         "flagged_tasks": flagged_tasks,
         "flagged_ok_tasks": flagged_ok_tasks,
+        "known_violation_tasks": known_tasks,
+        "boundary_review_tasks": boundary_tasks,
         "items": items,
         "note": C6_DISCLOSURE_NOTE,
     }
@@ -365,6 +465,8 @@ def classify_failures(record: dict) -> list[str]:
         float(record["verify_confidence_delta"]) > 0.05
     ):
         kinds.append("verify_confidence_drift")
+    if record.get("degraded"):
+        kinds.append("latency_budget_exceeded")
     return kinds
 
 
@@ -391,6 +493,9 @@ def _run_one(
         "routing_top3": [],
         "routing_hit": False,
         "conclusion_status": None,
+        "decision_verdict": None,
+        "decision_sufficient": None,
+        "advisories": [],
         "partial_categories": [],
         "citation_coverage": 0.0,
         "decision_score": 0,
@@ -403,6 +508,9 @@ def _run_one(
             "mock_zero" if provider_kind == "mock" else "unknown"
         ),
         "low_trust_downgrade": False,
+        "low_trust_downgraded": False,
+        "degraded": False,
+        "causal_wording_flagged": False,
         "replay_material": None,
         "replay_degraded": None,
         "verify_status_match_rate": None,
@@ -445,7 +553,20 @@ def _run_one(
         conclusion_status = result.conclusion["status"]
         record["conclusion_status"] = conclusion_status
         record["citation_coverage"] = _citation_coverage(result.conclusion)
-        record["low_trust_downgrade"] = _low_trust_downgraded(result.conclusion)
+        decision = result.conclusion.get("decision") or {}
+        if isinstance(decision, dict):
+            record["decision_verdict"] = decision.get("verdict")
+            record["decision_sufficient"] = decision.get("sufficient")
+        record["advisories"] = list(result.conclusion.get("advisories") or [])
+        low_trust = _low_trust_downgraded(result.conclusion, decision)
+        record["low_trust_downgrade"] = low_trust
+        record["low_trust_downgraded"] = low_trust
+        record["degraded"] = bool(
+            (result.conclusion.get("audit") or {}).get("degraded")
+        )
+        record["causal_wording_flagged"] = _causal_wording_flagged(
+            result.conclusion
+        )
         record["gaps"] = list(result.conclusion.get("gaps", []))
         if conclusion_status == "partial":
             categories = result.conclusion.get("partial_categories")
@@ -570,6 +691,7 @@ def _build_sections(metrics: dict) -> dict:
             "data_source": metrics["data_source"],
             "model": metrics["model"],
             "retrieval": metrics["retrieval"],
+            "decision_rule_version": metrics.get("decision_rule_version"),
             "decision_sufficiency_rate": metrics["decision_sufficiency_rate"],
             "decision_sufficiency_rate_ok_only": metrics[
                 "decision_sufficiency_rate_ok_only"
@@ -577,6 +699,7 @@ def _build_sections(metrics: dict) -> dict:
             "decision_sufficiency_definition": metrics[
                 "decision_sufficiency_definition"
             ],
+            "verdict_distribution": metrics.get("verdict_distribution"),
             "partial_rate": metrics["partial_rate"],
             "blocked_rate": metrics["blocked_rate"],
             "status_distribution": metrics["status_distribution"],
@@ -589,7 +712,24 @@ def _build_sections(metrics: dict) -> dict:
             "semantic_support_rate": metrics["semantic_support_rate"],
             "semantic_support_status": metrics["semantic_support_status"],
             "semantic_support_note": metrics["semantic_support_note"],
+            "semantic_support_pairs": metrics.get("semantic_support_pairs"),
+            "semantic_support_tasks": metrics.get("semantic_support_tasks"),
+            "semantic_support_partial_rate": metrics.get(
+                "semantic_support_partial_rate"
+            ),
+            "semantic_support_wrong_status_rate": metrics.get(
+                "semantic_support_wrong_status_rate"
+            ),
+            "semantic_support_agreement": metrics.get(
+                "semantic_support_agreement"
+            ),
             "low_trust_downgrade_rate": metrics["low_trust_downgrade_rate"],
+            "causal_wording_violation_count": metrics.get(
+                "causal_wording_violation_count"
+            ),
+            "causal_wording_flagged_tasks": metrics.get(
+                "causal_wording_flagged_tasks"
+            ),
         },
         "cost_latency": {
             "data_source": metrics["data_source"],
@@ -602,14 +742,34 @@ def _build_sections(metrics: dict) -> dict:
             "avg_extract_calls": metrics["avg_extract_calls"],
             "p50_latency_s": metrics["p50_latency_s"],
             "p95_latency_s": metrics["p95_latency_s"],
+            "degraded_rate": metrics.get("degraded_rate"),
+            "latency_soft_budget_s": metrics.get("latency_soft_budget_s"),
+            "latency_hard_budget_s": metrics.get("latency_hard_budget_s"),
+            "latency_over_hard_budget_count": metrics.get(
+                "latency_over_hard_budget_count"
+            ),
         },
     }
 
 
-def compute_metrics(records: list[dict], meta: dict | None = None) -> dict:
+def _apply_semantic_fields(target: dict, semantic: dict | None) -> None:
+    target.update(_semantic_defaults())
+    if semantic:
+        for key in SEMANTIC_FIELDS:
+            if key in semantic:
+                target[key] = semantic[key]
+
+
+def compute_metrics(
+    records: list[dict],
+    meta: dict | None = None,
+    semantic: dict | None = None,
+) -> dict:
     total = len(records)
     resolved_meta = _resolve_meta(meta, records)
     data_source = resolved_meta["data_source"]
+    soft_budget = resolved_meta.get("latency_soft_budget_s", 90)
+    hard_budget = resolved_meta.get("latency_hard_budget_s", 120)
     base = {
         "tasks": total,
         "completed": 0,
@@ -621,6 +781,8 @@ def compute_metrics(records: list[dict], meta: dict | None = None) -> dict:
         "decision_sufficiency_rate": 0.0,
         "decision_sufficiency_rate_ok_only": 0.0,
         "decision_sufficiency_definition": DECISION_SUFFICIENCY_DEFINITION,
+        "decision_rule_version": DECISION_RULE_VERSION,
+        "verdict_distribution": {item: 0 for item in VERDICT_ORDER},
         "blocked_rate": 0.0,
         "partial_rate": 0.0,
         "partial_breakdown": {item: 0 for item in PARTIAL_CATEGORIES},
@@ -638,21 +800,27 @@ def compute_metrics(records: list[dict], meta: dict | None = None) -> dict:
         "p50_latency_s": 0.0,
         "p95_latency_s": 0.0,
         "low_trust_downgrade_rate": 0.0,
+        "degraded_rate": 0.0,
+        "latency_soft_budget_s": soft_budget,
+        "latency_hard_budget_s": hard_budget,
+        "latency_over_hard_budget_count": 0,
+        "causal_wording_violation_count": 0,
+        "causal_wording_flagged_tasks": [],
+        "split_metrics": {},
+        "retention": resolved_meta.get("retention"),
         "offline_replay_pass_rate": 0.0,
         "offline_replay_runs": 0,
         "verify_replay_runs": 0,
         "verify_status_match_rate": 0.0,
         "verify_confidence_delta_mean": 0.0,
         "failure_counts": {},
-        "semantic_support_rate": None,
-        "semantic_support_status": "not_measured",
-        "semantic_support_note": SEMANTIC_SUPPORT_NOTE,
         "citation_coverage_kind": "structural",
         "citation_coverage_note": CITATION_COVERAGE_NOTE,
         "data_source": data_source,
         "model": resolved_meta["model"],
         "retrieval": resolved_meta["retrieval"],
     }
+    _apply_semantic_fields(base, semantic)
     if total == 0:
         base["sections"] = _build_sections(base)
         return base
@@ -686,6 +854,13 @@ def compute_metrics(records: list[dict], meta: dict | None = None) -> dict:
     for r in records:
         status = r.get("status") or "error"
         status_distribution[status] = status_distribution.get(status, 0) + 1
+
+    verdict_distribution = {item: 0 for item in VERDICT_ORDER}
+    for r in records:
+        verdict = r.get("decision_verdict") or "unknown"
+        if verdict not in verdict_distribution:
+            verdict = "unknown"
+        verdict_distribution[verdict] += 1
 
     ok_count = sum(
         1 for r in completed if _conclusion_status(r) == "ok"
@@ -750,6 +925,7 @@ def compute_metrics(records: list[dict], meta: dict | None = None) -> dict:
             "decision_sufficiency_rate_ok_only": round(
                 ok_count / max(1, len(completed)), 3
             ),
+            "verdict_distribution": verdict_distribution,
             "blocked_rate": round(
                 sum(
                     1
@@ -787,9 +963,29 @@ def compute_metrics(records: list[dict], meta: dict | None = None) -> dict:
             "p50_latency_s": _percentile(latencies, 0.5),
             "p95_latency_s": _percentile(latencies, 0.95),
             "low_trust_downgrade_rate": round(
-                sum(1 for r in completed if r.get("low_trust_downgrade"))
+                sum(1 for r in completed if _record_low_trust_downgraded(r))
                 / max(1, len(completed)),
                 3,
+            ),
+            "degraded_rate": round(
+                sum(1 for r in completed if r.get("degraded"))
+                / max(1, len(completed)),
+                3,
+            ),
+            "latency_over_hard_budget_count": sum(
+                1
+                for r in completed
+                if float(r.get("elapsed_s") or 0.0) > float(hard_budget or 0)
+            ),
+            "causal_wording_violation_count": sum(
+                1 for r in completed if r.get("causal_wording_flagged")
+            ),
+            "causal_wording_flagged_tasks": sorted(
+                {
+                    r.get("task_id")
+                    for r in completed
+                    if r.get("causal_wording_flagged") and r.get("task_id")
+                }
             ),
             "offline_replay_pass_rate": round(
                 len(replay_pass) / max(1, len(replay_runs)), 3
@@ -809,6 +1005,44 @@ def compute_metrics(records: list[dict], meta: dict | None = None) -> dict:
             "failure_counts": dict(sorted(failure_counts.items())),
         }
     )
+    split_groups: dict[str, list[dict]] = {}
+    for r in records:
+        split = str(r.get("split") or "unknown")
+        split_groups.setdefault(split, []).append(r)
+    semantic_by_split = (semantic or {}).get("by_split") or {}
+    split_metrics: dict[str, dict] = {}
+    for split, group in sorted(split_groups.items()):
+        split_completed = [r for r in group if r.get("status") != "error"]
+        split_ok = sum(
+            1 for r in split_completed if _conclusion_status(r) == "ok"
+        )
+        split_partial = sum(
+            1 for r in split_completed if _conclusion_status(r) == "partial"
+        )
+        split_verdict = {item: 0 for item in VERDICT_ORDER}
+        for r in group:
+            verdict = r.get("decision_verdict") or "unknown"
+            if verdict not in split_verdict:
+                verdict = "unknown"
+            split_verdict[verdict] += 1
+        split_semantic = semantic_by_split.get(split) or {}
+        split_metrics[split] = {
+            "tasks": len(group),
+            "completed": len(split_completed),
+            "errors": len(group) - len(split_completed),
+            "decision_sufficiency_rate": round(
+                split_ok / max(1, len(split_completed)), 3
+            ),
+            "partial_rate": round(
+                split_partial / max(1, len(split_completed)), 3
+            ),
+            "verdict_distribution": split_verdict,
+            "semantic_support_rate": split_semantic.get(
+                "semantic_support_rate"
+            ),
+        }
+    base["split_metrics"] = split_metrics
+    _apply_semantic_fields(base, semantic)
     base["sections"] = _build_sections(base)
     return base
 
@@ -820,10 +1054,20 @@ def build_report_artifact(
     data_source = metrics.get("data_source")
     notes = {
         "decision_sufficiency_rate": DECISION_SUFFICIENCY_DEFINITION,
+        "decision_semantics": (
+            "decision.rule_version=0.3.0：supported=支持；conflicting=证据反驳（可决策）；"
+            "unsupported=不可决策；ok 当且仅当全部主张可决策且无阻断缺口；"
+            "partial_categories 的 unresolved_conflict 仅表示证据内部冲突。"
+        ),
         "partial_breakdown": PARTIAL_BREAKDOWN_NOTE,
         "citation_coverage": CITATION_COVERAGE_NOTE,
         "semantic_support_rate": SEMANTIC_SUPPORT_NOTE,
         "credits": metrics.get("credits_note"),
+        "causal_wording_diagnostic": (
+            "causal_wording_flagged 仅诊断 supported 主张的疑似因果/绝对措辞，"
+            "不改变 status/verdict/ok-only；固定词表非穷尽，计数为下界"
+            "（如“能延长”未覆盖），C2 抽检覆盖。"
+        ),
         "decision_score": (
             "已弃用：仅 ok 记 3，其余记 0；决策充分率以 "
             "decision_sufficiency_rate_ok_only 为准"
@@ -839,10 +1083,43 @@ def build_report_artifact(
         "data_source": data_source,
         "model": metrics.get("model"),
         "retrieval": metrics.get("retrieval"),
+        "decision_rule_version": metrics.get("decision_rule_version"),
+        "decision_sufficiency_definition": metrics.get(
+            "decision_sufficiency_definition"
+        ),
+        "verdict_distribution": metrics.get("verdict_distribution"),
         "status_distribution": metrics.get("status_distribution"),
         "partial_breakdown": metrics.get("partial_breakdown"),
         "partial_breakdown_rates": metrics.get("partial_breakdown_rates"),
         "failure_counts": metrics.get("failure_counts"),
+        "semantic_support_rate": metrics.get("semantic_support_rate"),
+        "semantic_support_status": metrics.get("semantic_support_status"),
+        "semantic_support_note": metrics.get("semantic_support_note"),
+        "semantic_support_pairs": metrics.get("semantic_support_pairs"),
+        "semantic_support_tasks": metrics.get("semantic_support_tasks"),
+        "semantic_support_partial_rate": metrics.get(
+            "semantic_support_partial_rate"
+        ),
+        "semantic_support_wrong_status_rate": metrics.get(
+            "semantic_support_wrong_status_rate"
+        ),
+        "semantic_support_agreement": metrics.get("semantic_support_agreement"),
+        "annotations_file": metrics.get("annotations_file"),
+        "low_trust_downgrade_rate": metrics.get("low_trust_downgrade_rate"),
+        "causal_wording_violation_count": metrics.get(
+            "causal_wording_violation_count"
+        ),
+        "causal_wording_flagged_tasks": metrics.get(
+            "causal_wording_flagged_tasks"
+        ),
+        "degraded_rate": metrics.get("degraded_rate"),
+        "latency_soft_budget_s": metrics.get("latency_soft_budget_s"),
+        "latency_hard_budget_s": metrics.get("latency_hard_budget_s"),
+        "latency_over_hard_budget_count": metrics.get(
+            "latency_over_hard_budget_count"
+        ),
+        "split_metrics": metrics.get("split_metrics"),
+        "retention": metrics.get("retention"),
         "sections": metrics.get("sections"),
         "notes": notes,
     }
@@ -863,6 +1140,10 @@ def run_tasks(
 ) -> dict:
     root = _eval_root(runs_dir)
     root.mkdir(parents=True, exist_ok=True)
+    retention_stats = auto_purge(
+        [root, ROOT / "evals"],
+        config.raw_retention_days,
+    )
     config = Config.from_env(
         model=config.model,
         runs_dir=root / "runs",
@@ -876,6 +1157,11 @@ def run_tasks(
         num_ctx=config.num_ctx,
         num_predict=config.num_predict,
         request_timeout=config.request_timeout,
+        verify_num_predict=config.verify_num_predict,
+        soft_latency_s=config.soft_latency_s,
+        max_latency_s=config.max_latency_s,
+        raw_retention_days=0,
+        cache_retention_days=config.cache_retention_days,
     )
     data_source = "mock" if getattr(provider, "kind", None) == "mock" else "real"
     meta = {
@@ -897,6 +1183,9 @@ def run_tasks(
             "max_cloud_calls": options.max_cloud_calls,
             "max_cost_usd": options.max_cost_usd,
         },
+        "latency_soft_budget_s": getattr(options, "soft_latency_s", 90),
+        "latency_hard_budget_s": getattr(options, "max_latency_s", 120),
+        "retention": retention_stats,
     }
 
     records = [
@@ -938,6 +1227,7 @@ def run_tasks(
         "errors": metrics["errors"],
         "metrics": metrics,
         "records": records,
+        "retention": retention_stats,
     }
 
 
@@ -963,6 +1253,13 @@ def _infer_meta_from_metrics(metrics: dict, records: list[dict]) -> dict:
         meta["retrieval"] = dict(metrics["retrieval"])
     if metrics.get("data_source") in {"mock", "real"}:
         meta["data_source"] = metrics["data_source"]
+    for key in (
+        "latency_soft_budget_s",
+        "latency_hard_budget_s",
+        "retention",
+    ):
+        if metrics.get(key) is not None:
+            meta[key] = metrics[key]
     if (
         meta.get("data_source") in {"mock", "real"}
         and isinstance(meta.get("model"), dict)
@@ -1001,18 +1298,42 @@ def _infer_meta_from_metrics(metrics: dict, records: list[dict]) -> dict:
     return meta
 
 
-def _effective_metrics(metrics: dict, records: list[dict]) -> dict:
+def _semantic_from_metrics(metrics: dict) -> dict | None:
+    if metrics.get("semantic_support_status") != "measured":
+        return None
+    semantic = {key: metrics.get(key) for key in SEMANTIC_FIELDS}
+    by_split = {}
+    for split, item in (metrics.get("split_metrics") or {}).items():
+        if isinstance(item, dict) and item.get("semantic_support_rate") is not None:
+            by_split[split] = {
+                "semantic_support_rate": item["semantic_support_rate"]
+            }
+    if by_split:
+        semantic["by_split"] = by_split
+    return semantic
+
+
+def _effective_metrics(
+    metrics: dict,
+    records: list[dict],
+    semantic: dict | None = None,
+) -> dict:
     meta = _infer_meta_from_metrics(metrics, records)
+    if meta.get("retention") is None and metrics.get("retention") is not None:
+        meta["retention"] = metrics["retention"]
+    chosen_semantic = (
+        semantic if semantic is not None else _semantic_from_metrics(metrics)
+    )
     if records:
-        return compute_metrics(records, meta=meta)
-    derived = compute_metrics([], meta=meta)
+        return compute_metrics(records, meta=meta, semantic=chosen_semantic)
+    derived = compute_metrics([], meta=meta, semantic=chosen_semantic)
     merged = dict(derived)
     for key, value in metrics.items():
         if key in {
             "decision_sufficiency_rate",
             "decision_sufficiency_rate_ok_only",
             "sections",
-        }:
+        } or key in SEMANTIC_FIELDS:
             continue
         if value is not None:
             merged[key] = value
@@ -1022,19 +1343,19 @@ def _effective_metrics(metrics: dict, records: list[dict]) -> dict:
     merged["decision_sufficiency_rate_ok_only"] = merged[
         "decision_sufficiency_rate"
     ]
-    merged["semantic_support_rate"] = None
-    merged["semantic_support_status"] = "not_measured"
-    merged["semantic_support_note"] = SEMANTIC_SUPPORT_NOTE
+    _apply_semantic_fields(merged, chosen_semantic)
     merged["citation_coverage_kind"] = "structural"
     merged["citation_coverage_note"] = CITATION_COVERAGE_NOTE
     merged["sections"] = _build_sections(merged)
     return merged
 
 
-def write_report_json(runs_dir: Path) -> Path:
+def write_report_json(
+    runs_dir: Path, semantic: dict | None = None
+) -> Path:
     runs_dir = Path(runs_dir)
     metrics, records = _load_results(runs_dir)
-    effective = _effective_metrics(metrics, records)
+    effective = _effective_metrics(metrics, records, semantic=semantic)
     path = runs_dir / "report.json"
     path.write_text(
         json.dumps(
@@ -1048,6 +1369,277 @@ def write_report_json(runs_dir: Path) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def _safe_annotation_path(path) -> str:
+    p = Path(path)
+    try:
+        return str(p.resolve().relative_to(ROOT))
+    except (OSError, ValueError):
+        return p.name
+
+
+def apply_annotations(runs_dir: Path, annotation_paths) -> tuple[dict, list[dict]]:
+    """Load annotations, recompute metrics.json/report.json/report.md fields."""
+    from .annotations import compute_semantic_metrics, load_annotations
+
+    runs_dir = Path(runs_dir)
+    paths = (
+        [annotation_paths]
+        if isinstance(annotation_paths, (str, Path))
+        else list(annotation_paths or [])
+    )
+    rows = load_annotations(paths, runs_dir)
+    semantic = compute_semantic_metrics(rows, eval_dir=runs_dir)
+    semantic["annotations_file"] = ", ".join(
+        _safe_annotation_path(path) for path in paths
+    )
+    metrics, records = _load_results(runs_dir)
+    effective = _effective_metrics(metrics, records, semantic=semantic)
+    (runs_dir / "metrics.json").write_text(
+        json.dumps(effective, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return semantic, rows
+
+
+def build_eval_summary(
+    runs_dir: Path, annotation_paths=None
+) -> dict:
+    """Build a redacted, schema-valid eval summary for repository storage."""
+    from .annotations import compute_semantic_metrics, load_annotations
+    from .manifest import git_info
+
+    runs_dir = Path(runs_dir)
+    metrics, records = _load_results(runs_dir)
+    paths = []
+    if annotation_paths:
+        paths = (
+            [annotation_paths]
+            if isinstance(annotation_paths, (str, Path))
+            else list(annotation_paths)
+        )
+    rows: list[dict] = []
+    semantic: dict | None = None
+    if paths:
+        rows = load_annotations(paths, runs_dir)
+        semantic = compute_semantic_metrics(rows, eval_dir=runs_dir)
+        semantic["annotations_file"] = ", ".join(
+            _safe_annotation_path(path) for path in paths
+        )
+    effective = _effective_metrics(metrics, records, semantic=semantic)
+
+    task_summaries = []
+    for record in sorted(
+        records, key=lambda item: str(item.get("task_id") or "")
+    ):
+        confidence_overall = None
+        run_dir = record.get("run_dir")
+        if run_dir:
+            try:
+                conclusion = json.loads(
+                    (Path(run_dir) / "conclusion.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                confidence_overall = (
+                    (conclusion.get("confidence") or {}).get("overall")
+                )
+            except (OSError, json.JSONDecodeError):
+                confidence_overall = None
+        task_summaries.append(
+            {
+                "task_id": str(record.get("task_id") or ""),
+                "split": str(record.get("split") or "unknown"),
+                "status": str(record.get("status") or "error"),
+                "conclusion_status": record.get("conclusion_status"),
+                "decision_verdict": record.get("decision_verdict"),
+                "partial_categories": list(
+                    record.get("partial_categories") or []
+                ),
+                "citation_coverage": float(
+                    record.get("citation_coverage") or 0.0
+                ),
+                "confidence_overall": confidence_overall,
+                "elapsed_s": float(record.get("elapsed_s") or 0.0),
+                "credits": float(record.get("credits") or 0.0),
+                "failure_kinds": list(record.get("failure_kinds") or []),
+            }
+        )
+
+    annotations_summary = None
+    if rows:
+        semantic_rows = compute_semantic_metrics(rows, eval_dir=runs_dir)
+        annotations_summary = {
+            "task_ids": semantic_rows.get("task_ids", []),
+            "pairs": semantic_rows.get("semantic_support_pairs", 0),
+            "primary_pairs": len(
+                [row for row in rows if row.get("role") == "primary"]
+            ),
+            "review_pairs": len(
+                [row for row in rows if row.get("role") == "review"]
+            ),
+            "semantic_support_rate": semantic_rows.get("semantic_support_rate"),
+            "partial_rate": semantic_rows.get("semantic_support_partial_rate"),
+            "wrong_status_rate": semantic_rows.get(
+                "semantic_support_wrong_status_rate"
+            ),
+            "agreement": semantic_rows.get("semantic_support_agreement"),
+            "labelers": sorted({row.get("labeler") for row in rows}),
+            "roles": sorted({row.get("role") for row in rows}),
+            "files": [_safe_annotation_path(path) for path in paths],
+        }
+    elif effective.get("semantic_support_status") == "measured":
+        annotations_summary = {
+            "task_ids": [],
+            "pairs": effective.get("semantic_support_pairs", 0),
+            "semantic_support_rate": effective.get("semantic_support_rate"),
+            "partial_rate": effective.get("semantic_support_partial_rate"),
+            "wrong_status_rate": effective.get(
+                "semantic_support_wrong_status_rate"
+            ),
+            "agreement": effective.get("semantic_support_agreement"),
+            "files": [
+                str(effective.get("annotations_file") or "")
+            ],
+        }
+
+    notes = [
+        "decision_rule_version=0.3.0：supported=支持；conflicting=证据反驳（可决策）；"
+        "unsupported=不可决策；ok 当且仅当全部主张可决策且无阻断缺口。",
+        (
+            "semantic_support_rate 已由人工标注计算。"
+            if effective.get("semantic_support_status") == "measured"
+            else "semantic_support_rate 未测（需人工抽检）；未标注前不伪造数值。"
+        ),
+        "C6 D6=A：causal_wording_flagged 仅诊断 supported 主张的疑似因果/绝对措辞，"
+        "不改变 status/verdict；固定词表非穷尽，计数为下界。",
+        "holdout guardrail 非阻断（D4）：目标 ok-only ≥30% 或与 dev 差距 ≤20pp。",
+    ]
+    if effective.get("data_source") == "mock":
+        notes.append(
+            "mock 运行：离线样例检索，不得作为真实基线或达标依据。"
+        )
+    summary = {
+        "schema_version": "0.3.0",
+        "eval_id": runs_dir.name,
+        "created_at": utc_now(),
+        "decision_rule_version": effective.get(
+            "decision_rule_version", DECISION_RULE_VERSION
+        ),
+        "data_source": effective.get("data_source", "unknown"),
+        "model": effective.get("model") or {},
+        "retrieval": effective.get("retrieval") or {},
+        "code": git_info(),
+        "tasks": int(effective.get("tasks", len(records))),
+        "completed": int(effective.get("completed", 0)),
+        "errors": int(effective.get("errors", 0)),
+        "metrics": {
+            "decision_rule_version": effective.get(
+                "decision_rule_version", DECISION_RULE_VERSION
+            ),
+            "decision_sufficiency_rate": float(
+                effective.get("decision_sufficiency_rate") or 0.0
+            ),
+            "decision_sufficiency_rate_ok_only": float(
+                effective.get("decision_sufficiency_rate_ok_only") or 0.0
+            ),
+            "decision_sufficiency_definition": effective.get(
+                "decision_sufficiency_definition"
+            ),
+            "partial_rate": float(effective.get("partial_rate") or 0.0),
+            "partial_breakdown": effective.get("partial_breakdown") or {},
+            "partial_breakdown_rates": effective.get(
+                "partial_breakdown_rates"
+            )
+            or {},
+            "verdict_distribution": effective.get("verdict_distribution") or {},
+            "citation_coverage": float(
+                effective.get("citation_coverage") or 0.0
+            ),
+            "citation_coverage_kind": effective.get(
+                "citation_coverage_kind", "structural"
+            ),
+            "semantic_support_rate": effective.get("semantic_support_rate"),
+            "semantic_support_status": effective.get(
+                "semantic_support_status", "not_measured"
+            ),
+            "semantic_support_note": effective.get(
+                "semantic_support_note", SEMANTIC_SUPPORT_NOTE
+            ),
+            "semantic_support_pairs": int(
+                effective.get("semantic_support_pairs") or 0
+            ),
+            "semantic_support_tasks": int(
+                effective.get("semantic_support_tasks") or 0
+            ),
+            "semantic_support_partial_rate": effective.get(
+                "semantic_support_partial_rate"
+            ),
+            "semantic_support_wrong_status_rate": effective.get(
+                "semantic_support_wrong_status_rate"
+            ),
+            "semantic_support_agreement": effective.get(
+                "semantic_support_agreement"
+            ),
+            "low_trust_downgrade_rate": float(
+                effective.get("low_trust_downgrade_rate") or 0.0
+            ),
+            "p50_latency_s": float(effective.get("p50_latency_s") or 0.0),
+            "p95_latency_s": float(effective.get("p95_latency_s") or 0.0),
+            "degraded_rate": float(effective.get("degraded_rate") or 0.0),
+            "latency_soft_budget_s": int(
+                effective.get("latency_soft_budget_s") or 90
+            ),
+            "latency_hard_budget_s": int(
+                effective.get("latency_hard_budget_s") or 120
+            ),
+            "latency_over_hard_budget_count": int(
+                effective.get("latency_over_hard_budget_count") or 0
+            ),
+            "total_credits": float(effective.get("total_credits") or 0.0),
+            "avg_credits_per_task": float(
+                effective.get("avg_credits_per_task") or 0.0
+            ),
+            "avg_cost_usd": float(effective.get("avg_cost_usd") or 0.0),
+            "credits_source": str(
+                effective.get("credits_source") or "unknown"
+            ),
+            "failure_counts": effective.get("failure_counts") or {},
+            "split_metrics": effective.get("split_metrics") or {},
+            "causal_wording_violation_count": int(
+                effective.get("causal_wording_violation_count") or 0
+            ),
+            "causal_wording_flagged_tasks": list(
+                effective.get("causal_wording_flagged_tasks") or []
+            ),
+        },
+        "task_summaries": task_summaries,
+        "annotations": annotations_summary,
+        "notes": notes,
+    }
+    Validator(_schema("eval-summary")).validate(summary)
+    return summary
+
+
+def write_eval_summary(
+    runs_dir: Path,
+    annotation_paths=None,
+    out: Path | None = None,
+) -> Path:
+    runs_dir = Path(runs_dir)
+    summary = build_eval_summary(runs_dir, annotation_paths)
+    target = (
+        Path(out)
+        if out is not None
+        else ROOT / "reports" / "eval-summaries" / f"{runs_dir.name}.json"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return target
 
 
 def _pct(value) -> str:
@@ -1109,6 +1701,7 @@ def render_cli_summary(metrics: dict) -> str:
             ),
             (
                 f"[质量指标 | data_source={data_source}] "
+                f"决策语义版本={metrics.get('decision_rule_version', DECISION_RULE_VERSION)}；"
                 f"决策充分率(ok-only)={_pct(ok_rate)}；"
                 f"partial 率={_pct(partial_rate)}；"
                 f"状态分布={status_text}；"
@@ -1122,6 +1715,17 @@ def render_cli_summary(metrics: dict) -> str:
                 f"semantic_support_rate={semantic_text}"
             ),
             (
+                "[终点语义] "
+                "verdict 分布="
+                + "，".join(
+                    f"{key}={(metrics.get('verdict_distribution') or {}).get(key, 0)}"
+                    for key in VERDICT_ORDER
+                )
+                + f"；低可信降权率={_pct(metrics.get('low_trust_downgrade_rate', 0.0))}；"
+                f"causal_wording_violation_count={metrics.get('causal_wording_violation_count', 0)}；"
+                f"degraded_rate={_pct(metrics.get('degraded_rate', 0.0))}"
+            ),
+            (
                 "[成本与延迟] "
                 f"平均成本=${float(metrics.get('avg_cost_usd', 0.0)):.4f}/任务；"
                 f"平均 credits={float(metrics.get('avg_credits_per_task', 0.0)):.3f}/任务"
@@ -1131,7 +1735,9 @@ def render_cli_summary(metrics: dict) -> str:
                 f"{metrics.get('p95_latency_s', 0.0)}s；"
                 f"平均 search/extract="
                 f"{metrics.get('avg_search_calls', 0.0)}/"
-                f"{metrics.get('avg_extract_calls', 0.0)}"
+                f"{metrics.get('avg_extract_calls', 0.0)}；"
+                f"延迟预算(soft/hard)={metrics.get('latency_soft_budget_s', 90)}s/"
+                f"{metrics.get('latency_hard_budget_s', 120)}s"
             ),
         ]
     )
@@ -1235,12 +1841,13 @@ def render_report(runs_dir: Path) -> str:
             f"## 质量指标（quality）· data_source = {data_source}",
             "",
             f"- {config_line}",
+            f"- 决策语义版本：{metrics.get('decision_rule_version', DECISION_RULE_VERSION)}",
             f"- 决策充分率口径：{DECISION_SUFFICIENCY_DEFINITION}",
             f"- 引用覆盖率口径：{CITATION_COVERAGE_NOTE}",
             "",
             "| 指标 | 数值 | 目标 / 口径 |",
             "| --- | --- | --- |",
-            f"| 决策充分率（ok-only） | {_pct(metrics.get('decision_sufficiency_rate'))} | ≥ 70%；partial 记为不充分 |",
+            f"| 决策充分率（ok-only） | {_pct(metrics.get('decision_sufficiency_rate'))} | M1 ≥ 40%；长期 ≥ 70%；partial 记为不充分 |",
             f"| partial 率 | {_pct(metrics.get('partial_rate'))} | 基线 |",
             f"| blocked 率 | {_pct(metrics.get('blocked_rate'))} | 基线 |",
             f"| 结论状态分布 | {status_text} | 基线（ok/partial/blocked/needs_clarification/error） |",
@@ -1250,8 +1857,9 @@ def render_report(runs_dir: Path) -> str:
             "",
             "### partial 构成",
             "",
-            "多标签计数：一条任务可同时命中多类；分类来自结论卡 `claim.status` / "
-            "`gap_category` / `partial_categories`，旧产物无法归类的单列 `unknown`。",
+            "多标签计数：一条任务可同时命中多类；仅来自 `unsupported` 主张的 "
+            "`gap_category` / `partial_categories`；`conflicting` 表示证据反驳（可决策），"
+            "不再计入 `unresolved_conflict`；`unresolved_conflict` 仅表示证据内部冲突无法判定。",
             "",
             "| 类别 | 含义 | 任务数 | 占 partial 比例 |",
             "| --- | --- | --- | --- |",
@@ -1260,7 +1868,7 @@ def render_report(runs_dir: Path) -> str:
     category_labels = {
         "evidence_irrelevant": "证据无关",
         "evidence_insufficient": "证据不足",
-        "unresolved_conflict": "冲突未解",
+        "unresolved_conflict": "证据内部冲突未解",
         "unknown": "未知（无法归类）",
     }
     for category in PARTIAL_CATEGORIES:
@@ -1283,11 +1891,100 @@ def render_report(runs_dir: Path) -> str:
             f"| 平均单任务 credits | {float(metrics.get('avg_credits_per_task', 0.0)):.3f}（总 {float(metrics.get('total_credits', 0.0)):.3f}） | 口径：{credits_source} — {credits_note} |",
             f"| 延迟 P50 / P95 | {metrics.get('p50_latency_s', 0.0)}s / {metrics.get('p95_latency_s', 0.0)}s | 墙钟时间 |",
             f"| 平均 search / extract 调用 | {metrics.get('avg_search_calls', 0.0)} / {metrics.get('avg_extract_calls', 0.0)} | 每条任务 |",
+        ]
+    )
+
+    verdicts = metrics.get("verdict_distribution") or {}
+    lines.extend(
+        [
             "",
-            "## 分项",
+            "### 终点语义 / verdict 分布",
+            "",
+            "- 口径：`supported`=证据支持；`conflicting`=证据反驳（可决策的否定结论）；"
+            "`unsupported`=不可决策。`ok` 当且仅当全部主张可决策且无阻断缺口；"
+            "模型草稿 caveat、来源缺失、`<2` 证据仅为非阻断 `advisories`；"
+            "低可信仅来源为阻断项。",
+            "- verdict 分布："
+            + "，".join(f"{key}={verdicts.get(key, 0)}" for key in VERDICT_ORDER),
+            "",
+            "### 分层结果（split_metrics）",
+            "",
+            "| split | 任务数 | 完成 | 错误 | 决策充分率(ok-only) | partial 率 | semantic_support_rate |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    split_metrics = metrics.get("split_metrics") or {}
+    if split_metrics:
+        for split, item in sorted(split_metrics.items()):
+            split_semantic = item.get("semantic_support_rate")
+            lines.append(
+                f"| `{split}` | {item.get('tasks', 0)} | {item.get('completed', 0)} | "
+                f"{item.get('errors', 0)} | {_pct(item.get('decision_sufficiency_rate'))} | "
+                f"{_pct(item.get('partial_rate'))} | "
+                f"{SEMANTIC_SUPPORT_NOTE if split_semantic is None else _pct(split_semantic)} |"
+            )
+        lines.append(
+            "- holdout guardrail（非阻断，D4）：目标 ok-only ≥30% 或与 dev 差距 ≤20pp；"
+            "单次报告仅展示各 split 指标，跨运行比较见验收摘要/交付说明。"
+        )
+    else:
+        lines.append("| `unknown` | - | - | - | - | - | - |")
+
+    lines.extend(
+        [
+            "",
+            "### 人工抽检（semantic_support_rate）",
             "",
         ]
     )
+    if metrics.get("semantic_support_status") == "measured":
+        lines.extend(
+            [
+                f"- semantic_support_rate={_pct(semantic)}（严格口径 support/引用对；目标 ≥70%）",
+                f"- 引用对={metrics.get('semantic_support_pairs')}；"
+                f"任务数={metrics.get('semantic_support_tasks')}；"
+                f"partial 比例={metrics.get('semantic_support_partial_rate')}；"
+                f"wrong_status 比例={metrics.get('semantic_support_wrong_status_rate')}；"
+                f"盲复核一致率={metrics.get('semantic_support_agreement')}",
+                f"- 标注文件：`{metrics.get('annotations_file') or '未记录'}`",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"- semantic_support_rate：{SEMANTIC_SUPPORT_NOTE}（status={metrics.get('semantic_support_status')}）",
+                "- 抽检命令：`python3 -m intentcompiler eval sample <eval_dir> --n 10 --seed 42 --out <sheet.jsonl>`；"
+                "标注完成后用 `eval report <eval_dir> --annotations <file>` 回写指标；未标注前不伪造数值。",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "### 延迟预算与降级",
+            "",
+            f"- 延迟预算（D2）：soft={metrics.get('latency_soft_budget_s', 90)}s / "
+            f"hard={metrics.get('latency_hard_budget_s', 120)}s",
+            f"- 延迟 P50 / P95：{metrics.get('p50_latency_s', 0.0)}s / {metrics.get('p95_latency_s', 0.0)}s",
+            f"- degraded_rate={_pct(metrics.get('degraded_rate', 0.0))}；"
+            f"超硬预算任务数={metrics.get('latency_over_hard_budget_count', 0)}",
+            "",
+            "### 保留期清理",
+            "",
+        ]
+    )
+    retention = metrics.get("retention")
+    if isinstance(retention, dict):
+        lines.append(
+            f"- raw_retention_days={retention.get('raw_retention_days', retention.get('retention_days'))}；"
+            f"auto_purged_files={retention.get('auto_purged_files', retention.get('deleted_files', 0))}；"
+            f"auto_purged_bytes={retention.get('auto_purged_bytes', retention.get('bytes_freed', 0))}；"
+            f"warnings={len(retention.get('warnings') or [])}"
+        )
+    else:
+        lines.append("- 未记录（旧产物或未启用自动清理统计）。")
+
+    lines.extend(["", "## 分项", ""])
 
     confusion: dict[str, dict[str, int]] = {}
     for r in records:
@@ -1360,7 +2057,7 @@ def render_report(runs_dir: Path) -> str:
     lines.extend(
         [
             "",
-            "## C6 因果措辞披露（提示词层约束 · M0 未做运行时降级）",
+            "## C6 因果措辞披露（提示词层约束 · 仅诊断不改 status）",
             "",
             f"- {C6_DISCLOSURE_NOTE}",
             f"- 固定词表：`{C6_DISCLOSURE_PATTERN_TEXT}`",
@@ -1374,15 +2071,25 @@ def render_report(runs_dir: Path) -> str:
             "、".join(f"`{task_id}`" for task_id in disclosure["flagged_ok_tasks"])
             or "无"
         )
+        known_text = "、".join(
+            f"`{t}`" for t in disclosure.get("known_violation_tasks", [])
+        ) or "无"
+        boundary_text = "、".join(
+            f"`{t}`" for t in disclosure.get("boundary_review_tasks", [])
+        ) or "无"
         lines.append(
             f"- 命中 `supported` 主张 {disclosure['flagged_count']} 条，"
             f"涉及任务：{task_text}；"
             f"其中 `status=ok` 的任务：{ok_task_text}。"
         )
         lines.append(
+            f"- 已知违规（M0 基线/明确规则违反，需优先 C2 抽检）：{known_text}；"
+            f"词表边界需人工判定：{boundary_text}（固定词表非穷尽，计数为下界）。"
+        )
+        lines.append(
             f"- 注意：当前 ok-only={_pct(metrics.get('decision_sufficiency_rate'))}"
             "（按原始 status 统计，包含上述 `status=ok` 的违规样本）；"
-            "M0 未做运行时降级，这些样本未被剔除或改写。"
+            "M1 D6=A 未做运行时降级，这些样本未被剔除或改写。"
         )
         for item in disclosure["items"]:
             refs = "、".join(item.get("evidence_refs") or []) or "无"
@@ -1394,7 +2101,7 @@ def render_report(runs_dir: Path) -> str:
     else:
         lines.append(
             "- 未发现 `supported` 主张命中固定词表；这不能视为模型已保证遵守 C6"
-            "（M0 无确定性运行时校验）。"
+            "（固定词表非穷尽，且 M1 D6=A 无确定性运行时校验）。"
         )
 
     lines.extend(["", "## 结论", ""])
@@ -1426,13 +2133,13 @@ def render_report(runs_dir: Path) -> str:
             "不得作为真实基线或达标依据。"
         )
     elif data_source == "real":
-        if ok_rate >= 0.7:
+        if ok_rate >= 0.4:
             lines.append(
-                f"- 真实检索下决策充分率（ok-only）达到 ≥70% 目标（{_pct(ok_rate)}）。"
+                f"- 真实检索下决策充分率（ok-only）达到 M1 ≥40% 成功标准（{_pct(ok_rate)}；长期目标 ≥70%）。"
             )
         else:
             lines.append(
-                f"- 真实检索下决策充分率（ok-only）未达 ≥70% 目标（{_pct(ok_rate)}）。"
+                f"- 真实检索下决策充分率（ok-only）未达 M1 ≥40% 成功标准（{_pct(ok_rate)}）。"
             )
     else:
         lines.append(

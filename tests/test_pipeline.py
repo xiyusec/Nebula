@@ -152,9 +152,14 @@ class PipelineTest(unittest.TestCase):
     def test_end_to_end_with_mock_provider(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(MockProvider(ROOT / "fixtures/mock"), tmp)
-            self.assertEqual(result.status, "partial")
+            # M1 semantics: conflicting is a decidable refutation; draft gap
+            # is non-blocking advisory, so all claims are decidable -> ok.
+            self.assertEqual(result.status, "ok")
             self.assertIsNotNone(result.conclusion)
             self.assertIsNotNone(result.evidence)
+            self.assertEqual(result.conclusion["decision"]["verdict"], "mixed")
+            self.assertEqual(result.conclusion["gaps"], [])
+            self.assertTrue(result.conclusion["advisories"])
 
             Validator(self.schemas["conclusion"]).validate(result.conclusion)
             Validator(self.schemas["evidence"]).validate(result.evidence)

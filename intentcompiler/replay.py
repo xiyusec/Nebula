@@ -9,7 +9,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .canonical import file_hash
-from .conclusion import assemble_conclusion, blocked_conclusion, render_report
+from .conclusion import (
+    assemble_conclusion,
+    blocked_conclusion,
+    classify_partial_categories,
+    render_report,
+)
 from .config import ROOT, Config
 from .manifest import ModelRecorder, read_manifest
 from .prompts import VERIFY_SCHEMA, VERIFY_SYSTEM, verify_user
@@ -241,7 +246,7 @@ def replay_offline(bundle: RunBundle, *, out: Path | None = None) -> dict:
 
     record = bundle.verify_output()
     if record is None or not isinstance(record.get("parsed"), dict):
-        conclusion = json.loads(json.dumps(bundle.conclusion))
+        conclusion = normalize_legacy_conclusion(bundle.conclusion)
         audit = conclusion.setdefault("audit", {})
         audit["run_id"] = replay_run_id(bundle.old_run_id, "offline")
         audit["replay_of"] = bundle.old_run_id
@@ -260,6 +265,39 @@ def replay_offline(bundle: RunBundle, *, out: Path | None = None) -> dict:
         replay={"replay_of": bundle.old_run_id, "replay_mode": "offline"},
     )
     return _emit_replay(bundle, "offline", conclusion, out=out)
+
+
+def normalize_legacy_conclusion(conclusion: dict) -> dict:
+    """Backward-compatible normalization for pre-M1 degraded replay."""
+    normalized = json.loads(json.dumps(conclusion))
+    for claim in normalized.get("claims") or []:
+        status = claim.get("status")
+        if status == "unsupported":
+            if claim.get("evidence_refs"):
+                claim["evidence_refs"] = []
+            if not claim.get("gap_reason"):
+                claim["gap_reason"] = "旧产物未记录缺口说明"
+            if claim.get("gap_category") not in {
+                "evidence_irrelevant",
+                "evidence_insufficient",
+                "unresolved_conflict",
+                "unknown",
+            }:
+                claim["gap_category"] = "unknown"
+        elif status in {"supported", "conflicting"} and not claim.get(
+            "evidence_refs"
+        ):
+            claim["status"] = "unsupported"
+            claim["evidence_refs"] = []
+            claim["gap_reason"] = claim.get("gap_reason") or "旧产物缺少有效证据引用"
+            claim["gap_category"] = "unknown"
+    if normalized.get("status") == "partial" and not normalized.get(
+        "partial_categories"
+    ):
+        normalized["partial_categories"] = classify_partial_categories(
+            normalized
+        )
+    return normalized
 
 
 def _model_name(bundle: RunBundle) -> str:
@@ -290,7 +328,14 @@ def _verify_with_llm(
     bundle: RunBundle, llm, recorder: ModelRecorder | None = None
 ) -> dict:
     claim = bundle.intent["normalized_goal"]
-    user = verify_user(claim, bundle.evidence_items(), as_of=utc_now())
+    raw_created = (
+        (bundle.conclusion or {}).get("created_at")
+        or bundle.manifest.get("created_at")
+        or utc_now()
+    )
+    as_of = str(raw_created)[:10]
+    max_tokens = int(getattr(llm, "verify_num_predict", 768))
+    user = verify_user(claim, bundle.evidence_items(), as_of=as_of)
     started = time.monotonic()
     try:
         draft = llm.json_call(
@@ -299,6 +344,7 @@ def _verify_with_llm(
             user=user,
             schema=VERIFY_SCHEMA,
             validate=lambda obj: Validator(VERIFY_SCHEMA).validate(obj),
+            max_tokens=max_tokens,
         )
     except Exception as exc:  # LLMError and provider-specific failures
         raise ReplayError(f"回放核验模型失败：{exc}") from exc
@@ -312,6 +358,7 @@ def _verify_with_llm(
             raw=getattr(llm, "last_raw", None),
             latency_ms=int((time.monotonic() - started) * 1000),
             token_counts=getattr(llm, "last_meta", None),
+            request_overrides={"num_predict": max_tokens},
         )
     return draft
 
@@ -415,7 +462,8 @@ def replay_full(
     options = RunOptions(
         max_cloud_calls=max(2, int(budget.get("max_calls", 6))),
         max_cost_usd=max(0.0, float(budget.get("max_cost_usd", 0.05))),
-        max_latency_s=int(budget.get("elapsed_s", 600)) + 60,
+        soft_latency_s=int(budget.get("soft_latency_s", 90)),
+        max_latency_s=int(budget.get("max_latency_s", 120)),
         max_sources=int(budget.get("max_sources", 4)),
         approve=lambda method: True,
         cache_mode="auto" if allow_network else "replay",
@@ -430,6 +478,7 @@ def replay_full(
         now + options.max_latency_s,
         recorder,
         now,
+        soft_deadline=now + options.soft_latency_s,
         replay=replay,
         cache_root=bundle.run_dir / "cache",
         run_id=replay_run_id(bundle.old_run_id, "full"),

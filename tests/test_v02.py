@@ -105,7 +105,7 @@ class RunArtifactTest(unittest.TestCase):
             result = run_pipeline(tmp)
             manifest = read_manifest(result.run_dir)
             self.assertEqual(manifest["schema_version"], "0.2.0")
-            self.assertEqual(manifest["status"], "partial")
+            self.assertEqual(manifest["status"], "ok")
             self.assertTrue((result.run_dir / "model_outputs/03_verify.json").exists())
             self.assertTrue((result.run_dir / "cache/search").exists())
             self.assertGreaterEqual(manifest["cache"]["search_entries"], 1)
@@ -281,13 +281,13 @@ class ReplayTest(unittest.TestCase):
             result = run_pipeline(tmp)
             bundle = load_run(result.run_dir)
             verify = replay_verify(bundle, FakeLLM())
-            self.assertEqual(verify["conclusion"]["status"], "partial")
+            self.assertEqual(verify["conclusion"]["status"], "ok")
             self.assertEqual(verify["manifest"]["replay"]["replay_mode"], "verify")
 
             full = replay_full(
                 bundle, FakeLLM(), MockProvider(ROOT / "fixtures/mock")
             )
-            self.assertEqual(full["conclusion"]["status"], "partial")
+            self.assertEqual(full["conclusion"]["status"], "ok")
             self.assertTrue(full["manifest"]["replay"]["offline_capable"])
 
     def test_replay_refuses_to_overwrite_source(self):

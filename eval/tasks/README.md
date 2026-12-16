@@ -2,7 +2,11 @@
 
 `*.jsonl`，一行一条任务，字段由 `schemas/eval-task.schema.json` 约束。
 
-当前只有 `dev.jsonl`（20 条脱敏核验任务）。`test` / `holdout` 等真实基线跑通后再补，避免先污染指标。
+当前任务集：
+
+- `dev.jsonl`（20 条脱敏核验任务）：**逐字节冻结**，主验收与历史对比只用这 20 条；sha256 锁定在 `strata.json`，`validate.py` 会拦截任何改动。
+- `holdout.jsonl`（12 条）：4 层（`supported`/`refuted`/`insufficient`/`mixed`）× 3 条、6 领域 × 2 条；主题与 dev 20 条不重复。**标签为草稿，待 owner 确认**（`labeler="待owner确认"`、`notes` 标注），代码冻结后只跑一次，作为非阻断 guardrail。
+- `strata.json`：分层 sidecar（schema 0.3.0），记录 `dev_sha256` 与 dev+holdout 每条任务的 `split`/`stratum`/`topic_domain`。
 
 ## 字段
 
@@ -10,6 +14,8 @@
 | --- | --- | --- |
 | `task_id` | ✅ | `task_<小写字母数字下划线>`，全局唯一 |
 | `split` | ✅ | `dev` / `test` / `holdout` |
+| `stratum` |  | `supported` / `refuted` / `insufficient` / `mixed`（holdout 必填；dev 由 `strata.json` 映射） |
+| `topic_domain` |  | `health` / `technology` / `law_policy` / `science_environment` / `economics_workplace` / `daily_life`（holdout 必填） |
 | `raw_intent` | ✅ | 用户原话，保留自然的模糊与歧义 |
 | `expected_intent_type` | ✅ | 目前核验链路只接受 `verify` |
 | `expected_methods_top3` | ✅ | 期望进入路由 top-3 的方法 |
@@ -30,6 +36,9 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --provider mock
 # 缺 Key 会以 missing_tavily_api_key 错误退出，不会产出伪基线
 python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 
+# holdout 仅在代码冻结后的最终验收跑一次（非阻断 guardrail）
+python3 -m intentcompiler eval run eval/tasks/holdout.jsonl --replay-mode verify
+
 # 默认写到 evals/<UTC 时间戳>/，包含 report.md / report.json / metrics.json / results.jsonl
 python3 -m intentcompiler eval report evals/<eval_id>
 ```
@@ -37,6 +46,8 @@ python3 -m intentcompiler eval report evals/<eval_id>
 `evals/` 在 `.gitignore` 中：运行产物和指标不进仓库，任务夹具进仓库。
 
 报告分区展示链路指标与质量指标；质量指标标注 `data_source = real|mock` 及模型/检索配置。`decision_sufficiency_rate` 只把 `ok` 记为充分，`partial` 按证据无关/证据不足/冲突未解/unknown 拆分；`semantic_support_rate` 未做人工抽检前显示“未测（需人工抽检）”。
+
+M1 终点语义（`decision.rule_version=0.3.0`）：`supported`=证据支持；`conflicting`=证据反驳（可决策的否定结论）；`unsupported`=不可决策。`ok` 当且仅当全部主张可决策且无阻断缺口；模型草稿 caveat、来源缺失、`<2` 证据写入 `advisories`，不再把 `ok` 误打成 `partial`。`partial_categories` 的 `unresolved_conflict` 仅表示证据内部冲突。报告同时展示 `verdict_distribution`、`split_metrics`、`causal_wording_violation_count`、延迟预算/降级与保留期清理信息。
 
 ## 标注原则
 

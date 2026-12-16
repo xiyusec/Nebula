@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -82,6 +83,115 @@ def check(instance, schema: dict, label: str, *, count: bool = True) -> bool:
         return False
 
 
+def _check_task_guards(root: Path, schemas: dict) -> None:
+    # ---- strata / dev freeze / holdout guard -----------------------------
+    strata_path = root / "eval/tasks/strata.json"
+    dev_path = root / "eval/tasks/dev.jsonl"
+    holdout_path = root / "eval/tasks/holdout.jsonl"
+    try:
+        strata = load_json(strata_path)
+        check(strata, schemas["eval-strata"], "eval strata schema")
+        actual_sha = hashlib.sha256(dev_path.read_bytes()).hexdigest()
+        if actual_sha != strata["dev_sha256"]:
+            fail(
+                f"dev.jsonl sha256 mismatch: expected {strata['dev_sha256']}, got {actual_sha}"
+            )
+        else:
+            ok("dev.jsonl sha256 locked by strata.json")
+        task_rows = {}
+        for path in sorted((root / "eval/tasks").glob("*.jsonl")):
+            for _line_no, task in load_jsonl(path):
+                task_rows[task["task_id"]] = task
+        strata_tasks = strata.get("tasks", {})
+        missing = sorted(set(task_rows) - set(strata_tasks))
+        extra = sorted(set(strata_tasks) - set(task_rows))
+        if missing:
+            fail(f"strata missing task ids: {missing}")
+        if extra:
+            fail(f"strata has unknown task ids: {extra}")
+        for task_id, task in task_rows.items():
+            entry = strata_tasks.get(task_id)
+            if not entry:
+                continue
+            if entry["split"] != task["split"]:
+                fail(f"strata split mismatch for {task_id}")
+            if task["split"] == "holdout":
+                if task.get("stratum") != entry["stratum"]:
+                    fail(f"holdout stratum mismatch for {task_id}")
+                if task.get("topic_domain") != entry["topic_domain"]:
+                    fail(f"holdout topic_domain mismatch for {task_id}")
+        if not missing and not extra:
+            ok(f"strata covers all {len(task_rows)} tasks")
+        if holdout_path.exists():
+            holdout_tasks = [
+                task for _ln, task in load_jsonl(holdout_path)
+            ]
+            if len(holdout_tasks) != 12:
+                fail(f"holdout must have 12 tasks, found {len(holdout_tasks)}")
+            else:
+                ok("holdout has 12 tasks")
+            strata_counts = {}
+            domain_counts = {}
+            for _ln, task in load_jsonl(holdout_path):
+                strata_counts[task.get("stratum")] = (
+                    strata_counts.get(task.get("stratum"), 0) + 1
+                )
+                domain_counts[task.get("topic_domain")] = (
+                    domain_counts.get(task.get("topic_domain"), 0) + 1
+                )
+            if set(strata_counts.values()) == {3} and len(strata_counts) == 4:
+                ok("holdout strata 4 x 3")
+            else:
+                fail(f"holdout strata counts invalid: {strata_counts}")
+            if set(domain_counts.values()) == {2} and len(domain_counts) == 6:
+                ok("holdout domains 6 x 2")
+            else:
+                fail(f"holdout domain counts invalid: {domain_counts}")
+    except (OSError, json.JSONDecodeError, SchemaError) as exc:
+        fail(f"strata/holdout check failed: {exc}")
+
+
+def _check_artifact_checks(root: Path, schemas: dict) -> None:
+    summaries_dir = root / "reports/eval-summaries"
+    if summaries_dir.is_dir():
+        summary_files = sorted(summaries_dir.glob("*.json"))
+        for path in summary_files:
+            try:
+                text = path.read_text(encoding="utf-8")
+                data = json.loads(text)
+            except (OSError, json.JSONDecodeError) as exc:
+                fail(f"summary {path.name}: cannot load: {exc}")
+                continue
+            if not check(data, schemas["eval-summary"], f"summary {path.name}"):
+                continue
+            if re.search(
+                r"tvly-[A-Za-z0-9_-]{6,}|TAVILY_API_KEY|/Users/", text
+            ):
+                fail(
+                    f"summary {path.name}: contains forbidden secret/absolute path pattern"
+                )
+            else:
+                ok(f"summary {path.name}: redacted")
+        if not summary_files:
+            ok("reports/eval-summaries: no summary files yet")
+    annotations_dir = root / "eval/annotations"
+    if annotations_dir.is_dir():
+        for path in sorted(annotations_dir.glob("*.jsonl")):
+            try:
+                records = load_jsonl(path)
+            except SchemaError as exc:
+                fail(str(exc))
+                continue
+            for line_no, row in records:
+                check(
+                    row,
+                    schemas["semantic-annotation"],
+                    f"annotation {path.name}:{line_no}",
+                    count=False,
+                )
+            ok(f"annotations {path.name}: {len(records)} row(s)")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -105,6 +215,9 @@ def main() -> int:
         "method": ROOT / "schemas/method-card.schema.json",
         "run-manifest": ROOT / "schemas/run-manifest.schema.json",
         "eval-task": ROOT / "schemas/eval-task.schema.json",
+        "eval-strata": ROOT / "schemas/eval-strata.schema.json",
+        "semantic-annotation": ROOT / "schemas/semantic-annotation.schema.json",
+        "eval-summary": ROOT / "schemas/eval-summary.schema.json",
         "replay-diff": ROOT / "schemas/replay-diff.schema.json",
     }
     schemas = {}
@@ -185,6 +298,9 @@ def main() -> int:
                 count=False,
             )
         ok(f"eval tasks {path.name}: {len(records)} task(s)")
+
+    _check_task_guards(ROOT, schemas)
+    _check_artifact_checks(ROOT, schemas)
 
     # ---- seed method cards ----------------------------------------------
     print("\n[4/6] seed method cards")
