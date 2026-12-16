@@ -1379,6 +1379,43 @@ def _safe_annotation_path(path) -> str:
         return p.name
 
 
+def _sanitize_retention_for_summary(retention) -> dict | None:
+    """Keep retention stats while redacting any local path/secret in warnings."""
+    if not isinstance(retention, dict):
+        return None
+    result = {}
+    for key in (
+        "raw_retention_days",
+        "disabled",
+        "candidate_files",
+        "auto_purged_files",
+        "auto_purged_bytes",
+    ):
+        if key in retention:
+            result[key] = retention[key]
+    warnings = retention.get("warnings")
+    if isinstance(warnings, list):
+        sanitized = []
+        for item in warnings:
+            text = str(item)
+            text = re.sub(
+                r"tvly-[A-Za-z0-9_-]{6,}", "[REDACTED_KEY]", text
+            )
+            text = re.sub(
+                r"TAVILY_API_KEY\s*=\s*\S+",
+                "TAVILY_API_KEY=[REDACTED]",
+                text,
+            )
+            text = re.sub(
+                r"(?:[A-Za-z]:)?(?:/Users/|/home/|/private/|/tmp/|/var/folders/)[^\s\"']*",
+                "[LOCAL_PATH]",
+                text,
+            )
+            sanitized.append(text)
+        result["warnings"] = sanitized
+    return result
+
+
 def apply_annotations(runs_dir: Path, annotation_paths) -> tuple[dict, list[dict]]:
     """Load annotations, recompute metrics.json/report.json/report.md fields."""
     from .annotations import compute_semantic_metrics, load_annotations
@@ -1612,6 +1649,9 @@ def build_eval_summary(
             ),
             "causal_wording_flagged_tasks": list(
                 effective.get("causal_wording_flagged_tasks") or []
+            ),
+            "retention": _sanitize_retention_for_summary(
+                effective.get("retention")
             ),
         },
         "task_summaries": task_summaries,

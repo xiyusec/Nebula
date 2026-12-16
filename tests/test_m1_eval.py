@@ -210,6 +210,14 @@ def _make_eval_dir(
         },
         "latency_soft_budget_s": 90,
         "latency_hard_budget_s": 120,
+        "retention": {
+            "raw_retention_days": 14,
+            "disabled": False,
+            "candidate_files": 0,
+            "auto_purged_files": 0,
+            "auto_purged_bytes": 0,
+            "warnings": [],
+        },
     }
     metrics = compute_metrics(records, meta=meta)
     (eval_dir / "results.jsonl").write_text(
@@ -711,11 +719,11 @@ class AnnotationsM1Test(unittest.TestCase):
         metrics = compute_semantic_metrics(primary_rows + review_rows)
         self.assertEqual(metrics["semantic_support_agreement"], 0.5)
 
-    def test_annotations_allow_readonly_evidence_context_fields(self):
+    def test_annotations_reject_evidence_context_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             eval_dir = _make_eval_dir(Path(tmp), _six_plus_ten_plus_one_specs())
             path = eval_dir.parent / "context-annotations.jsonl"
-            row = {
+            base_row = {
                 "schema_version": "0.3.0",
                 "eval_id": eval_dir.name,
                 "task_id": "task_supported_0",
@@ -723,20 +731,32 @@ class AnnotationsM1Test(unittest.TestCase):
                 "evidence_ref": "ev_1",
                 "claim_status": "supported",
                 "label": "support",
-                "note": "context fields allowed",
+                "note": "narrow annotation",
                 "labeler": "owner",
                 "labeled_at": "2026-12-18",
                 "role": "primary",
-                "claim_text": "待核验主张",
-                "evidence_uri": "https://example.org/task_supported_0/ev_1",
-                "evidence_trust": "medium",
-                "excerpt_hint": "raw/ev_1.txt",
-                "evidence_title": "evidence ev_1",
-                "evidence_excerpt": "可读证据摘录",
             }
-            path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            for extra in (
+                "claim_text",
+                "evidence_uri",
+                "evidence_title",
+                "evidence_excerpt",
+                "excerpt_hint",
+            ):
+                row = dict(base_row)
+                row[extra] = "context payload"
+                path.write_text(
+                    json.dumps(row, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(AnnotationError):
+                    load_annotations([path], eval_dir)
+            path.write_text(
+                json.dumps(base_row, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
             rows = load_annotations([path], eval_dir)
-            self.assertEqual(rows[0]["evidence_excerpt"], "可读证据摘录")
+            self.assertEqual(rows[0]["note"], "narrow annotation")
 
     def test_report_with_annotations_rewrites_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -805,6 +825,21 @@ class AnnotationsM1Test(unittest.TestCase):
                 data_source="mock",
             )
             summary_path = eval_dir.parent / "summary.json"
+            metrics_path = eval_dir / "metrics.json"
+            stored_metrics = json.loads(metrics_path.read_text())
+            stored_metrics["retention"] = {
+                "raw_retention_days": 14,
+                "disabled": False,
+                "candidate_files": 2,
+                "auto_purged_files": 1,
+                "auto_purged_bytes": 128,
+                "warnings": ["root missing /Users/secret/path"],
+            }
+            metrics_path.write_text(
+                json.dumps(stored_metrics, ensure_ascii=False, indent=2)
+                + "\n",
+                encoding="utf-8",
+            )
             target = write_eval_summary(eval_dir, out=summary_path)
             summary = json.loads(target.read_text())
             Validator(
@@ -826,6 +861,14 @@ class AnnotationsM1Test(unittest.TestCase):
             )
             self.assertEqual(
                 summary["metrics"]["causal_wording_violation_count"], 0
+            )
+            retention = summary["metrics"]["retention"]
+            self.assertEqual(retention["raw_retention_days"], 14)
+            self.assertEqual(retention["candidate_files"], 2)
+            self.assertEqual(retention["auto_purged_files"], 1)
+            self.assertEqual(retention["auto_purged_bytes"], 128)
+            self.assertEqual(
+                retention["warnings"], ["root missing [LOCAL_PATH]"]
             )
 
     def test_cli_sample_and_summary(self):

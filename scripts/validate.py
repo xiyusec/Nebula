@@ -41,6 +41,33 @@ ERRORS: list[str] = []
 
 CAPABILITY_PATTERN = re.compile(r"^[a-z][a-z0-9]*([.][a-z][a-z0-9_]*)+$")
 METHOD_PATTERN = re.compile(r"^m_[a-z0-9_]+$")
+SECRET_RE = re.compile(r"tvly-[A-Za-z0-9_-]{6,}|TAVILY_API_KEY")
+LOCAL_PATH_RE = re.compile(
+    r"/Users/|/home/|/private/|/tmp/|/var/folders/|[A-Za-z]:\\\\"
+)
+URL_RE = re.compile(r"https?://", re.IGNORECASE)
+ANNOTATION_CONTEXT_FIELD_RE = re.compile(
+    r'"(?:claim_text|evidence_uri|evidence_title|evidence_excerpt|excerpt_hint)"'
+)
+ANNOTATION_RAW_REF_RE = re.compile(
+    r"\braw/|evidence\.excerpt|model_outputs|full_ref", re.IGNORECASE
+)
+MAX_ANNOTATION_LINE_LENGTH = 2000
+
+
+def _sensitive_reason(text: str, *, annotations: bool = False) -> str | None:
+    if SECRET_RE.search(text):
+        return "secret-like token"
+    if LOCAL_PATH_RE.search(text):
+        return "local absolute path"
+    if annotations:
+        if URL_RE.search(text):
+            return "URL in annotation"
+        if ANNOTATION_CONTEXT_FIELD_RE.search(text):
+            return "context/long-text field in annotation"
+        if ANNOTATION_RAW_REF_RE.search(text):
+            return "raw/excerpt reference in annotation"
+    return None
 
 
 def ok(message: str, *, count: bool = True) -> None:
@@ -164,11 +191,10 @@ def _check_artifact_checks(root: Path, schemas: dict) -> None:
                 continue
             if not check(data, schemas["eval-summary"], f"summary {path.name}"):
                 continue
-            if re.search(
-                r"tvly-[A-Za-z0-9_-]{6,}|TAVILY_API_KEY|/Users/", text
-            ):
+            reason = _sensitive_reason(text)
+            if reason:
                 fail(
-                    f"summary {path.name}: contains forbidden secret/absolute path pattern"
+                    f"summary {path.name}: contains forbidden {reason}"
                 )
             else:
                 ok(f"summary {path.name}: redacted")
@@ -183,12 +209,27 @@ def _check_artifact_checks(root: Path, schemas: dict) -> None:
                 fail(str(exc))
                 continue
             for line_no, row in records:
+                raw_line = (
+                    path.read_text(encoding="utf-8").splitlines()[line_no - 1]
+                )
+                if len(raw_line) > MAX_ANNOTATION_LINE_LENGTH:
+                    fail(
+                        f"annotation {path.name}:{line_no}: line too long "
+                        f"({len(raw_line)} > {MAX_ANNOTATION_LINE_LENGTH})"
+                    )
                 check(
                     row,
                     schemas["semantic-annotation"],
                     f"annotation {path.name}:{line_no}",
                     count=False,
                 )
+                reason = _sensitive_reason(
+                    raw_line, annotations=True
+                )
+                if reason:
+                    fail(
+                        f"annotation {path.name}:{line_no}: forbidden {reason}"
+                    )
             ok(f"annotations {path.name}: {len(records)} row(s)")
 
 

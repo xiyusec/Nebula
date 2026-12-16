@@ -47,6 +47,14 @@ def _valid_summary() -> dict:
             "avg_cost_usd": 0.0,
             "failure_counts": {},
             "split_metrics": {},
+            "retention": {
+                "raw_retention_days": 14,
+                "disabled": False,
+                "candidate_files": 0,
+                "auto_purged_files": 0,
+                "auto_purged_bytes": 0,
+                "warnings": [],
+            },
         },
         "task_summaries": [],
         "annotations": None,
@@ -202,6 +210,58 @@ class CIM1Test(unittest.TestCase):
             module.ERRORS.clear()
             module._check_artifact_checks(root, schemas)
             self.assertTrue(module.ERRORS)
+
+    def test_validate_rejects_sensitive_annotation_content(self):
+        module = _load_validate_module()
+        schemas = {
+            "eval-summary": json.loads(
+                (ROOT / "schemas/eval-summary.schema.json").read_text()
+            ),
+            "semantic-annotation": json.loads(
+                (ROOT / "schemas/semantic-annotation.schema.json").read_text()
+            ),
+        }
+        base = {
+            "schema_version": "0.3.0",
+            "eval_id": "20261218T000000Z",
+            "task_id": "task_001",
+            "claim_id": "c1",
+            "evidence_ref": "ev_1",
+            "claim_status": "supported",
+            "label": "support",
+            "note": "ok",
+            "labeler": "owner",
+            "labeled_at": "2026-12-18",
+            "role": "primary",
+        }
+        cases = [
+            ({**base, "note": "see https://example.org/source"}, "URL"),
+            ({**base, "note": "key tvly-fake-secret-abc"}, "secret"),
+            ({**base, "note": "path /Users/someone/file.txt"}, "local absolute path"),
+            ({**base, "claim_text": "主张全文"}, "context"),
+            ({**base, "note": "see raw/ev_1.txt"}, "raw"),
+            (
+                {**base, "labeler": "x" * 1900, "note": "长" * 500},
+                "too long",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            annotations = root / "eval/annotations"
+            annotations.mkdir(parents=True)
+            path = annotations / "20261218T000000Z.jsonl"
+            for row, marker in cases:
+                path.write_text(
+                    json.dumps(row, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                module.CHECKS = 0
+                module.ERRORS.clear()
+                module._check_artifact_checks(root, schemas)
+                self.assertTrue(
+                    any(marker.lower() in err.lower() for err in module.ERRORS),
+                    (marker, module.ERRORS),
+                )
 
 
 if __name__ == "__main__":

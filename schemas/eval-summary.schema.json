@@ -94,7 +94,8 @@
         "failure_counts": { "type": "object" },
         "split_metrics": { "type": "object" },
         "causal_wording_violation_count": { "type": "integer" },
-        "causal_wording_flagged_tasks": { "type": "array" }
+        "causal_wording_flagged_tasks": { "type": "array" },
+        "retention": { "type": ["object", "null"] }
       }
     },
     "task_summaries": {
