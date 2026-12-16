@@ -127,6 +127,31 @@
         "elapsed_s": { "type": "number", "minimum": 0 }
       }
     },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "search_calls",
+        "extract_calls",
+        "credits",
+        "credits_source"
+      ],
+      "properties": {
+        "search_calls": { "type": "integer", "minimum": 0 },
+        "extract_calls": { "type": "integer", "minimum": 0 },
+        "credits": { "type": "number", "minimum": 0 },
+        "credits_source": {
+          "enum": [
+            "provider_reported",
+            "estimated_from_calls",
+            "mock_zero",
+            "mixed",
+            "not_billed"
+          ]
+        },
+        "credits_note": { "type": "string" }
+      }
+    },
     "artifacts": {
       "type": "object",
       "additionalProperties": false,

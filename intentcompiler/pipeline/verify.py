@@ -133,6 +133,8 @@ class ToolRecorder:
         latency_ms: int,
         cost_usd: float,
         error: str | None = None,
+        credits: float | None = None,
+        credits_source: str | None = None,
     ) -> None:
         self._n += 1
         record = {
@@ -143,9 +145,57 @@ class ToolRecorder:
             "latency_ms": max(0, int(latency_ms)),
             "cost_usd": round(float(cost_usd), 6),
         }
+        if credits is not None:
+            record["credits"] = round(float(credits), 6)
+        if credits_source:
+            record["credits_source"] = credits_source
         if error:
             record["error"] = error[:500]
         self.items.append(record)
+
+
+def summarize_usage(tool_calls: list[dict] | None, provider_kind: str) -> dict:
+    """Aggregate search/extract call counts and credits for a run manifest."""
+    calls = list(tool_calls or [])
+    search_calls = sum(
+        1 for item in calls if item.get("capability") == "web.search"
+    )
+    extract_calls = sum(
+        1 for item in calls if item.get("capability") == "web.fetch"
+    )
+    credits = round(
+        sum(float(item.get("credits") or 0.0) for item in calls), 6
+    )
+    sources = {
+        item.get("credits_source")
+        for item in calls
+        if item.get("credits_source")
+    }
+    billed_sources = sources - {"not_billed"}
+    if provider_kind == "mock":
+        source = "mock_zero"
+    elif not billed_sources:
+        source = "not_billed"
+    elif billed_sources == {"provider_reported"}:
+        source = "provider_reported"
+    elif "provider_reported" in billed_sources:
+        source = "mixed"
+    else:
+        source = "estimated_from_calls"
+    note = {
+        "mock_zero": "mock 检索不消耗 credits",
+        "provider_reported": "按 Provider 返回的 usage/credits 统计",
+        "mixed": "部分调用按 Provider 返回的 usage/credits，其余按调用次数估算",
+        "estimated_from_calls": "Provider 未返回 usage/credits，按调用次数估算：search=1 / extract=1 credit",
+        "not_billed": "未发起检索/抓取调用",
+    }[source]
+    return {
+        "search_calls": search_calls,
+        "extract_calls": extract_calls,
+        "credits": credits,
+        "credits_source": source,
+        "credits_note": note,
+    }
 
 
 SCHEMA_FILES = {
@@ -293,6 +343,7 @@ class VerifyPipeline:
         routes: list[RouteCandidate] = []
         conclusion: dict | None = None
         cache: ProviderCache | None = None
+        tools: ToolRecorder | None = None
         effective_run_id = run_id or store.dir.name
         try:
             if intent["clarification_needed"]:
@@ -315,6 +366,7 @@ class VerifyPipeline:
                     replay=replay,
                     policy=None,
                     cache=None,
+                    tools=None,
                     run_id=effective_run_id,
                 )
                 return PipelineResult(
@@ -431,6 +483,7 @@ class VerifyPipeline:
                 replay=replay,
                 policy=policy,
                 cache=cache,
+                tools=tools,
                 run_id=effective_run_id,
             )
             return PipelineResult(
@@ -443,6 +496,10 @@ class VerifyPipeline:
         except Exception as exc:
             store.trace("error", type=type(exc).__name__, message=str(exc)[:500])
             self._flush_models(store, recorder)
+            try:
+                setattr(exc, "run_dir", store.dir)
+            except (AttributeError, TypeError):
+                pass
             try:
                 self._write_manifest(
                     store,
@@ -457,6 +514,7 @@ class VerifyPipeline:
                     replay=replay,
                     policy=policy,
                     cache=cache,
+                    tools=tools,
                     run_id=effective_run_id,
                 )
             except Exception:
@@ -482,6 +540,7 @@ class VerifyPipeline:
         replay: dict | None = None,
         policy: PolicyEngine | None = None,
         cache: ProviderCache | None = None,
+        tools: ToolRecorder | None = None,
         run_id: str | None = None,
     ) -> None:
         if not options.write_manifest:
@@ -546,6 +605,10 @@ class VerifyPipeline:
             budget=budget,
             cache_stats=cache_stats,
             artifacts=artifacts,
+            usage=summarize_usage(
+                tools.items if tools else None,
+                provider.kind if hasattr(provider, "kind") else self.provider.kind,
+            ),
             replay=replay_entry,
         )
         self._validate(manifest, "run-manifest", "运行清单")
@@ -751,6 +814,21 @@ class VerifyPipeline:
                 status = "error"
                 error = str(exc)
             elapsed = int((time.monotonic() - started) * 1000)
+            usage = getattr(provider, "last_usage", None) or {}
+            if status == "error":
+                credits = 0.0
+                credits_source = (
+                    "mock_zero"
+                    if getattr(provider, "kind", None) == "mock"
+                    else "not_billed"
+                )
+            else:
+                credits = float(usage.get("credits") or 0.0)
+                credits_source = usage.get("source") or (
+                    "mock_zero"
+                    if getattr(provider, "kind", None) == "mock"
+                    else "estimated_from_calls"
+                )
             recorder.add(
                 "web.search",
                 {"query": safe_query},
@@ -758,6 +836,8 @@ class VerifyPipeline:
                 elapsed,
                 provider.cost_per_search,
                 error,
+                credits=credits,
+                credits_source=credits_source,
             )
             store.trace(
                 "search",
@@ -838,6 +918,21 @@ class VerifyPipeline:
                 status = "error"
                 error = str(exc)
             elapsed = int((time.monotonic() - started) * 1000)
+            usage = getattr(provider, "last_usage", None) or {}
+            if status == "error":
+                credits = 0.0
+                credits_source = (
+                    "mock_zero"
+                    if getattr(provider, "kind", None) == "mock"
+                    else "not_billed"
+                )
+            else:
+                credits = float(usage.get("credits") or 0.0)
+                credits_source = usage.get("source") or (
+                    "mock_zero"
+                    if getattr(provider, "kind", None) == "mock"
+                    else "estimated_from_calls"
+                )
             recorder.add(
                 "web.fetch",
                 {"url": result.url},
@@ -845,6 +940,8 @@ class VerifyPipeline:
                 elapsed,
                 provider.cost_per_extract,
                 error,
+                credits=credits,
+                credits_source=credits_source,
             )
             store.trace(
                 "fetch",

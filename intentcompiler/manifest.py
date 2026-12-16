@@ -119,6 +119,7 @@ def build_manifest(
     budget: dict,
     cache_stats: dict,
     artifacts: dict[str, Path],
+    usage: dict | None = None,
     replay: dict | None = None,
     argv: list[str] | None = None,
     cwd: str | None = None,
@@ -203,6 +204,8 @@ def build_manifest(
         manifest["routing"] = routing
     if labels:
         manifest["labels"] = labels
+    if usage is not None:
+        manifest["usage"] = usage
     return manifest
 
 

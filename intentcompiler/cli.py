@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from .config import ROOT, Config
+from .config import ROOT, Config, env_file_path
 from .llm import LLMError, OllamaClient
 from .pipeline.verify import PipelineError, RunOptions, VerifyPipeline
 from .policy import PolicyError
@@ -127,10 +127,19 @@ def _llm(config: Config) -> OllamaClient:
     )
 
 
+def _print_provider_error(exc: ProviderError) -> None:
+    code = getattr(exc, "code", "provider_error")
+    print(f"错误[{code}]: {exc}", file=sys.stderr)
+
+
 def cmd_doctor(args) -> int:
     config = _config_from_args(args)
+    env_path = env_file_path()
     print(f"Ollama host : {config.ollama_host}")
     print(f"模型        : {config.model}")
+    print(
+        f"环境文件    : {env_path}（{'存在' if env_path.exists() else '不存在'}）"
+    )
 
     model_ready = False
     ollama_ready = False
@@ -154,7 +163,10 @@ def cmd_doctor(args) -> int:
             provider_ready = True
             print("Tavily Key  : 已设置")
         else:
-            print("Tavily Key  : 未设置 — export TAVILY_API_KEY=... 或使用 --provider mock")
+            print(
+                "Tavily Key  : 未设置 — 写入仓库根 .env、"
+                "export TAVILY_API_KEY=...，或使用 --provider mock"
+            )
     elif provider_name == "mock":
         fixture = ROOT / "fixtures/mock/index.json"
         provider_ready = fixture.exists()
@@ -177,7 +189,10 @@ def cmd_doctor(args) -> int:
         print(f"  ollama pull {config.model}")
     if not provider_ready:
         if provider_name == "tavily":
-            print("  export TAVILY_API_KEY=tvly-...   # 或加 --provider mock 跑离线样例")
+            print(
+                "  写入仓库根 .env（TAVILY_API_KEY=tvly-...）或 "
+                "export TAVILY_API_KEY=tvly-...   # 或加 --provider mock 跑离线样例"
+            )
         else:
             print("  检查 fixtures/mock/index.json")
     print(
@@ -208,7 +223,7 @@ def cmd_run(args) -> int:
             config.provider, config.tavily_api_key, ROOT / "fixtures/mock"
         )
     except ProviderError as exc:
-        print(f"错误: {exc}", file=sys.stderr)
+        _print_provider_error(exc)
         return 1
 
     def approve(method: dict) -> bool:
@@ -243,7 +258,10 @@ def cmd_run(args) -> int:
     try:
         result = pipeline.run(args.intent, options)
     except (PipelineError, PolicyError, ProviderError, LLMError) as exc:
-        print(f"错误: {exc}", file=sys.stderr)
+        if isinstance(exc, ProviderError):
+            _print_provider_error(exc)
+        else:
+            print(f"错误: {exc}", file=sys.stderr)
         return 1
 
     if result.status == "needs_clarification":
@@ -314,7 +332,10 @@ def cmd_replay(args) -> int:
                 allow_network=args.allow_network,
             )
     except (ReplayError, PipelineError, ProviderError, LLMError) as exc:
-        print(f"错误: {exc}", file=sys.stderr)
+        if isinstance(exc, ProviderError):
+            _print_provider_error(exc)
+        else:
+            print(f"错误: {exc}", file=sys.stderr)
         return 2
 
     exit_code = 0
@@ -358,7 +379,14 @@ def cmd_replay(args) -> int:
 
 
 def cmd_eval(args) -> int:
-    from .eval import EvalError, load_tasks, render_report, run_tasks
+    from .eval import (
+        EvalError,
+        load_tasks,
+        render_cli_summary,
+        render_report,
+        run_tasks,
+        write_report_json,
+    )
 
     if args.eval_command == "report":
         runs_dir = Path(args.runs_dir).expanduser()
@@ -370,6 +398,10 @@ def cmd_eval(args) -> int:
         out = Path(args.out).expanduser() if args.out else runs_dir / "report.md"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(report, encoding="utf-8")
+        try:
+            write_report_json(runs_dir)
+        except EvalError:
+            pass
         if args.json:
             print(runs_dir / "metrics.json")
         else:
@@ -378,16 +410,16 @@ def cmd_eval(args) -> int:
 
     config = _config_from_args(args)
     try:
-        tasks = load_tasks(Path(args.tasks).expanduser())
-    except EvalError as exc:
-        print(f"错误: {exc}", file=sys.stderr)
-        return 1
-
-    try:
         provider = make_provider(
             config.provider, config.tavily_api_key, ROOT / "fixtures/mock"
         )
     except ProviderError as exc:
+        _print_provider_error(exc)
+        return 1
+
+    try:
+        tasks = load_tasks(Path(args.tasks).expanduser())
+    except EvalError as exc:
         print(f"错误: {exc}", file=sys.stderr)
         return 1
 
@@ -410,7 +442,10 @@ def cmd_eval(args) -> int:
             replay_mode=args.replay_mode,
         )
     except (EvalError, PipelineError, PolicyError, ProviderError, LLMError) as exc:
-        print(f"错误: {exc}", file=sys.stderr)
+        if isinstance(exc, ProviderError):
+            _print_provider_error(exc)
+        else:
+            print(f"错误: {exc}", file=sys.stderr)
         return 1
 
     metrics_path = summary["runs_dir"] / "metrics.json"
@@ -421,8 +456,11 @@ def cmd_eval(args) -> int:
             f"完成 {summary['completed']}/{summary['total']} 条任务，"
             f"错误 {summary['errors']} 条。"
         )
-        print("指标：", json.dumps(summary["metrics"], ensure_ascii=False))
+        print(render_cli_summary(summary.get("metrics", {})))
         print("运行目录：", summary["runs_dir"])
+        print("报告：", summary["runs_dir"] / "report.md")
+        print("指标 JSON：", metrics_path)
+        print("报告 JSON：", summary["runs_dir"] / "report.json")
     return 0 if summary["completed"] else 1
 
 

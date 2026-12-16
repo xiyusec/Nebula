@@ -23,14 +23,20 @@
 ## 运行
 
 ```bash
-# LLM 仍需 Ollama；Provider 可用 mock 离线样例
+# mock 链路验证：LLM 仍需 Ollama；Provider 用 mock 离线样例（data_source=mock，不是真实基线）
 python3 -m intentcompiler eval run eval/tasks/dev.jsonl --provider mock
 
-# 默认写到 evals/<UTC 时间戳>/
+# 真实检索基线：默认 provider=tavily，读取仓库根 .env 或 TAVILY_API_KEY
+# 缺 Key 会以 missing_tavily_api_key 错误退出，不会产出伪基线
+python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
+
+# 默认写到 evals/<UTC 时间戳>/，包含 report.md / report.json / metrics.json / results.jsonl
 python3 -m intentcompiler eval report evals/<eval_id>
 ```
 
 `evals/` 在 `.gitignore` 中：运行产物和指标不进仓库，任务夹具进仓库。
+
+报告分区展示链路指标与质量指标；质量指标标注 `data_source = real|mock` 及模型/检索配置。`decision_sufficiency_rate` 只把 `ok` 记为充分，`partial` 按证据无关/证据不足/冲突未解/unknown 拆分；`semantic_support_rate` 未做人工抽检前显示“未测（需人工抽检）”。
 
 ## 标注原则
 

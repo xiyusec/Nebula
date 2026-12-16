@@ -58,6 +58,7 @@
     "综述全文与作者利益冲突声明不可得（付费墙）",
     "缺少随机对照或孟德尔随机化证据来支持因果推断"
   ],
+  "partial_categories": ["unresolved_conflict"],
   "options": [
     {
       "label": "采用谨慎表述",

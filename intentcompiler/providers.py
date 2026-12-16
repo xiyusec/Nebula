@@ -15,7 +15,16 @@ from urllib.parse import urlparse
 
 
 class ProviderError(Exception):
-    pass
+    code = "provider_error"
+
+    def __init__(self, message: str, *, code: str | None = None):
+        super().__init__(message)
+        if code:
+            self.code = code
+
+
+class MissingApiKeyError(ProviderError):
+    code = "missing_tavily_api_key"
 
 
 @dataclass
@@ -77,17 +86,24 @@ class TavilyProvider:
     kind = "cloud"
     cost_per_search = 0.004
     cost_per_extract = 0.001
+    # Fallback credit estimates when Tavily does not return usage.credits.
+    credits_per_search = 1.0
+    credits_per_extract = 1.0
     endpoint = "https://api.tavily.com"
 
     def __init__(self, api_key: str | None, *, timeout: int = 30):
-        if not api_key:
-            raise ProviderError(
-                "缺少 TAVILY_API_KEY。请设置环境变量，或加 `--provider mock` 使用离线样例。"
+        if not api_key or not str(api_key).strip():
+            raise MissingApiKeyError(
+                "缺少 TAVILY_API_KEY：未在环境变量或仓库根 .env 中找到。"
+                "请写入仓库根 .env、export TAVILY_API_KEY=...，"
+                "或加 `--provider mock` 使用离线样例。"
             )
         self.api_key = api_key
         self.timeout = timeout
+        self.last_usage: dict | None = None
 
     def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+        self.last_usage = None
         data = self._post(
             "/search",
             {
@@ -97,6 +113,7 @@ class TavilyProvider:
                 "include_raw_content": False,
             },
         )
+        self.last_usage = self._parse_usage(data, self.credits_per_search)
         results = []
         for item in data.get("results", []):
             url = item.get("url") or ""
@@ -117,8 +134,10 @@ class TavilyProvider:
         self, urls: list[str], titles: dict[str, str] | None = None
     ) -> list[Page]:
         titles = titles or {}
+        self.last_usage = None
         pages: list[Page] = []
         data = self._post("/extract", {"urls": urls})
+        self.last_usage = self._parse_usage(data, self.credits_per_extract)
 
         by_url = {
             item.get("url"): item.get("raw_content") or ""
@@ -153,11 +172,35 @@ class TavilyProvider:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
+            if self.api_key:
+                body = body.replace(str(self.api_key), "***")
             raise ProviderError(f"Tavily HTTP {exc.code}: {body[:500]}") from exc
         except urllib.error.URLError as exc:
             raise ProviderError(f"Tavily 连接失败: {exc.reason}") from exc
         except json.JSONDecodeError as exc:
             raise ProviderError(f"Tavily 返回了非 JSON 内容: {exc}") from exc
+
+    @staticmethod
+    def _parse_usage(data: dict, fallback_credits: float) -> dict:
+        usage = data.get("usage") if isinstance(data, dict) else None
+        candidates = []
+        if isinstance(usage, dict):
+            candidates.extend([usage.get("credits"), usage.get("total_credits")])
+        if isinstance(data, dict):
+            candidates.append(data.get("credits"))
+        for value in candidates:
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return {
+                    "credits": round(float(value), 6),
+                    "source": "provider_reported",
+                    "raw_usage": usage if isinstance(usage, dict) else None,
+                }
+        return {
+            "credits": round(float(fallback_credits), 6),
+            "source": "estimated_from_calls",
+            "raw_usage": usage if isinstance(usage, dict) else None,
+            "note": "Tavily 响应未返回 usage.credits，按调用次数估算：search=1 / extract=1 credit",
+        }
 
     def _fetch_fallback(self, url: str) -> str:
         parsed = urlparse(url)
@@ -192,9 +235,12 @@ class MockProvider:
     kind = "mock"
     cost_per_search = 0.0
     cost_per_extract = 0.0
+    credits_per_search = 0.0
+    credits_per_extract = 0.0
 
     def __init__(self, fixtures_dir: Path):
         self.fixtures_dir = fixtures_dir
+        self.last_usage: dict | None = None
         index_path = fixtures_dir / "index.json"
         if not index_path.exists():
             raise ProviderError(f"缺少离线样例: {index_path}")
@@ -213,11 +259,21 @@ class MockProvider:
         self._by_url = {result.url: result for result in self.results}
 
     def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+        self.last_usage = {
+            "credits": 0.0,
+            "source": "mock_zero",
+            "raw_usage": None,
+        }
         return self.results[:max_results]
 
     def extract(
         self, urls: list[str], titles: dict[str, str] | None = None
     ) -> list[Page]:
+        self.last_usage = {
+            "credits": 0.0,
+            "source": "mock_zero",
+            "raw_usage": None,
+        }
         titles = titles or {}
         pages = []
         for url in urls:
