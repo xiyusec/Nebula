@@ -1,0 +1,777 @@
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from test_pipeline import FakeLLM
+
+from intentcompiler.cli import main as cli_main
+from intentcompiler.conclusion import (
+    assemble_conclusion,
+    classify_partial_categories,
+)
+from intentcompiler.config import ROOT, Config
+from intentcompiler.eval import (
+    compute_metrics,
+    load_tasks,
+    render_cli_summary,
+    render_report,
+    run_tasks,
+)
+from intentcompiler.manifest import build_manifest, read_manifest
+from intentcompiler.pipeline.verify import RunOptions, VerifyPipeline
+from intentcompiler.providers import (
+    MissingApiKeyError,
+    MockProvider,
+    TavilyProvider,
+)
+from intentcompiler.replay import diff_runs, load_run, replay_offline
+from intentcompiler.routing import load_methods
+from intentcompiler.schema import Validator
+
+
+def _load_schema(name: str) -> dict:
+    return json.loads(
+        (ROOT / "schemas" / f"{name}.schema.json").read_text(encoding="utf-8")
+    )
+
+
+def _assemble(draft_claims: list[dict], gaps: list[str] | None = None) -> dict:
+    intent = {"intent_id": "int_test", "raw_intent": "x"}
+    evidence = [
+        {"evidence_id": "ev_1", "trust": "high", "ttl_s": 3600},
+        {"evidence_id": "ev_2", "trust": "medium", "ttl_s": 86400},
+    ]
+    pack = {"evidence_pack_id": "evp_test", "coverage": {"missing": []}}
+    draft = {
+        "conclusion": "测试结论",
+        "claims": draft_claims,
+        "overall_confidence": 0.5,
+        "confidence_basis": "测试",
+        "gaps": gaps or [],
+    }
+    return assemble_conclusion(
+        intent,
+        draft,
+        evidence,
+        pack,
+        model_name="fake-model",
+        redactions_applied=False,
+        method_cards=[],
+        run_id="run_test",
+    )
+
+
+def _claim(
+    status: str,
+    *,
+    text: str = "待核验主张",
+    refs: list[str] | None = None,
+    gap_reason: str | None = None,
+    gap_category: str | None = None,
+) -> dict:
+    claim = {
+        "text": text,
+        "status": status,
+        "confidence": 0.5,
+        "evidence_refs": refs if refs is not None else [],
+    }
+    if gap_reason is not None:
+        claim["gap_reason"] = gap_reason
+    if gap_category is not None:
+        claim["gap_category"] = gap_category
+    return claim
+
+
+class PartialClassificationTest(unittest.TestCase):
+    def setUp(self):
+        self.schema = _load_schema("conclusion-card")
+
+    def test_evidence_irrelevant_category(self):
+        conclusion = _assemble(
+            [_claim("unsupported", gap_reason="证据与主张无关", gap_category="evidence_irrelevant")]
+        )
+        self.assertEqual(conclusion["status"], "partial")
+        self.assertEqual(conclusion["partial_categories"], ["evidence_irrelevant"])
+        self.assertEqual(
+            conclusion["claims"][0]["gap_category"], "evidence_irrelevant"
+        )
+        Validator(self.schema).validate(conclusion)
+
+    def test_evidence_insufficient_category(self):
+        conclusion = _assemble(
+            [_claim("unsupported", gap_reason="证据不足", gap_category="evidence_insufficient")]
+        )
+        self.assertEqual(conclusion["partial_categories"], ["evidence_insufficient"])
+        self.assertEqual(conclusion["claims"][0]["gap_category"], "evidence_insufficient")
+        Validator(self.schema).validate(conclusion)
+
+    def test_unresolved_conflict_category(self):
+        conclusion = _assemble(
+            [_claim("conflicting", refs=["ev_1", "ev_2"])]
+        )
+        self.assertEqual(conclusion["status"], "partial")
+        self.assertEqual(conclusion["partial_categories"], ["unresolved_conflict"])
+        Validator(self.schema).validate(conclusion)
+
+    def test_missing_category_falls_back_to_unknown(self):
+        conclusion = _assemble([_claim("unsupported", gap_reason="模型未分类")])
+        self.assertEqual(conclusion["partial_categories"], ["unknown"])
+        self.assertEqual(conclusion["claims"][0]["gap_category"], "unknown")
+        Validator(self.schema).validate(conclusion)
+
+    def test_gaps_only_partial_is_evidence_insufficient(self):
+        conclusion = _assemble(
+            [_claim("supported", refs=["ev_1"])],
+            gaps=["综述全文不可得"],
+        )
+        self.assertEqual(conclusion["status"], "partial")
+        self.assertEqual(conclusion["partial_categories"], ["evidence_insufficient"])
+        Validator(self.schema).validate(conclusion)
+
+    def test_multiple_categories_are_multi_label(self):
+        conclusion = _assemble(
+            [
+                _claim("conflicting", text="存在冲突的主张", refs=["ev_1"]),
+                _claim(
+                    "unsupported",
+                    text="证据无关的主张",
+                    gap_reason="证据无关",
+                    gap_category="evidence_irrelevant",
+                ),
+            ]
+        )
+        self.assertEqual(
+            conclusion["partial_categories"],
+            ["evidence_irrelevant", "unresolved_conflict"],
+        )
+        self.assertEqual(
+            classify_partial_categories(conclusion),
+            ["evidence_irrelevant", "unresolved_conflict"],
+        )
+
+    def test_ok_conclusion_has_no_partial_categories(self):
+        conclusion = _assemble([_claim("supported", refs=["ev_1", "ev_2"])])
+        self.assertEqual(conclusion["status"], "ok")
+        self.assertNotIn("partial_categories", conclusion)
+        Validator(self.schema).validate(conclusion)
+
+    def test_pipeline_assigns_model_gap_category(self):
+        class IrrelevantLLM(FakeLLM):
+            def json_call(self, **kwargs):
+                obj = super().json_call(**kwargs)
+                if "overall_confidence" in obj:
+                    obj = {
+                        **obj,
+                        "claims": [
+                            {
+                                "text": "待核验主张与检索证据无关",
+                                "status": "unsupported",
+                                "confidence": 0.1,
+                                "evidence_refs": [],
+                                "gap_reason": "所有证据均讨论其他主题",
+                                "gap_category": "evidence_irrelevant",
+                            }
+                        ],
+                        "gaps": [],
+                    }
+                return obj
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Config(model="fake-model", runs_dir=Path(tmp) / "runs")
+            pipeline = VerifyPipeline(
+                IrrelevantLLM(),
+                MockProvider(ROOT / "fixtures/mock"),
+                config=config,
+                methods=load_methods(),
+            )
+            result = pipeline.run(
+                "核实睡眠不足是否会显著增加阿尔茨海默病风险",
+                RunOptions(max_cloud_calls=6, max_sources=4),
+            )
+            self.assertEqual(result.status, "partial")
+            self.assertEqual(
+                result.conclusion["partial_categories"], ["evidence_irrelevant"]
+            )
+            self.assertEqual(
+                result.conclusion["claims"][0]["gap_category"],
+                "evidence_irrelevant",
+            )
+            Validator(self.schema).validate(result.conclusion)
+
+
+class EvalMetricsM0Test(unittest.TestCase):
+    def test_twenty_mock_tasks_partial_and_ok_only_zero(self):
+        tasks = load_tasks(ROOT / "eval/tasks/dev.jsonl")
+        self.assertEqual(len(tasks), 20)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            eval_dir = tmp_path / "eval"
+            summary = run_tasks(
+                tasks,
+                llm=FakeLLM(),
+                provider=MockProvider(ROOT / "fixtures/mock"),
+                config=Config(model="fake-model", runs_dir=tmp_path / "runs"),
+                options=RunOptions(max_cloud_calls=6, max_sources=4),
+                runs_dir=eval_dir,
+            )
+            metrics = summary["metrics"]
+            self.assertEqual(summary["completed"], 20)
+            self.assertEqual(metrics["partial_rate"], 1.0)
+            self.assertEqual(metrics["decision_sufficiency_rate"], 0.0)
+            self.assertEqual(metrics["decision_sufficiency_rate_ok_only"], 0.0)
+            self.assertEqual(metrics["status_distribution"]["partial"], 20)
+            self.assertEqual(metrics["data_source"], "mock")
+            self.assertEqual(metrics["sections"]["quality"]["data_source"], "mock")
+            self.assertIsNone(metrics["semantic_support_rate"])
+            self.assertEqual(metrics["semantic_support_status"], "not_measured")
+            self.assertEqual(
+                metrics["semantic_support_note"], "未测（需人工抽检）"
+            )
+            self.assertEqual(metrics["citation_coverage_kind"], "structural")
+            self.assertEqual(metrics["total_credits"], 0.0)
+            self.assertEqual(metrics["avg_credits_per_task"], 0.0)
+            self.assertEqual(metrics["credits_source"], "mock_zero")
+            self.assertEqual(
+                set(metrics["partial_breakdown"].keys()),
+                {
+                    "evidence_irrelevant",
+                    "evidence_insufficient",
+                    "unresolved_conflict",
+                    "unknown",
+                },
+            )
+            self.assertEqual(
+                sum(metrics["partial_breakdown"].values()), 20
+            )
+            for record in summary["records"]:
+                self.assertEqual(record["status"], "partial")
+                self.assertEqual(record["data_source"], "mock")
+                self.assertGreaterEqual(record["search_calls"], 1)
+                self.assertGreaterEqual(record["extract_calls"], 1)
+                self.assertEqual(record["credits"], 0.0)
+                self.assertEqual(record["credits_source"], "mock_zero")
+                self.assertIn("elapsed_s", record)
+                self.assertTrue(record["partial_categories"])
+
+            report_path = eval_dir / "report.md"
+            self.assertTrue(report_path.exists())
+            report = report_path.read_text(encoding="utf-8")
+            self.assertIn("链路指标", report)
+            self.assertIn("质量指标", report)
+            self.assertIn("data_source = mock", report)
+            self.assertIn("数据来源：mock", report)
+            self.assertIn("决策充分率（ok-only）", report)
+            self.assertIn("0.0%", report)
+            self.assertIn("partial 构成", report)
+            self.assertIn("未测（需人工抽检）", report)
+            self.assertIn("结构性指标", report)
+            self.assertIn("成本与延迟", report)
+            self.assertIn("credits", report)
+
+            metrics_json = json.loads(
+                (eval_dir / "metrics.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(metrics_json["sections"]["quality"]["data_source"], "mock")
+            self.assertIn("pipeline", metrics_json["sections"])
+            self.assertIn("cost_latency", metrics_json["sections"])
+            report_json = json.loads(
+                (eval_dir / "report.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(report_json["data_source"], "mock")
+            self.assertEqual(report_json["sections"]["quality"]["data_source"], "mock")
+            self.assertIn("pipeline", report_json["sections"])
+            self.assertIn("quality", report_json["sections"])
+            self.assertIn("cost_latency", report_json["sections"])
+            self.assertIn("semantic_support_rate", report_json["notes"])
+
+    def test_ok_only_definition_cost_and_latency_aggregation(self):
+        records = [
+            {
+                "status": "ok",
+                "conclusion_status": "ok",
+                "intent_type": "verify",
+                "expected_intent_type": "verify",
+                "routing_hit": True,
+                "citation_coverage": 1.0,
+                "cost_usd": 0.01,
+                "elapsed_s": 2.0,
+                "search_calls": 2,
+                "extract_calls": 3,
+                "credits": 3.0,
+                "credits_source": "provider_reported",
+                "low_trust_downgrade": False,
+                "replay_material": False,
+                "failure_kinds": [],
+                "data_source": "real",
+                "provider_name": "tavily",
+                "provider_kind": "cloud",
+            },
+            {
+                "status": "partial",
+                "conclusion_status": "partial",
+                "partial_categories": ["evidence_insufficient"],
+                "intent_type": "verify",
+                "expected_intent_type": "verify",
+                "routing_hit": True,
+                "citation_coverage": 1.0,
+                "cost_usd": 0.03,
+                "elapsed_s": 4.0,
+                "search_calls": 3,
+                "extract_calls": 2,
+                "credits": 4.0,
+                "credits_source": "provider_reported",
+                "low_trust_downgrade": False,
+                "replay_material": False,
+                "failure_kinds": ["partial"],
+                "data_source": "real",
+                "provider_name": "tavily",
+                "provider_kind": "cloud",
+            },
+            {
+                "status": "partial",
+                "conclusion_status": "partial",
+                "partial_categories": ["evidence_irrelevant"],
+                "intent_type": "verify",
+                "expected_intent_type": "verify",
+                "routing_hit": True,
+                "citation_coverage": 1.0,
+                "cost_usd": 0.02,
+                "elapsed_s": 6.0,
+                "search_calls": 1,
+                "extract_calls": 1,
+                "credits": 2.0,
+                "credits_source": "provider_reported",
+                "low_trust_downgrade": False,
+                "replay_material": False,
+                "failure_kinds": ["partial"],
+                "data_source": "real",
+                "provider_name": "tavily",
+                "provider_kind": "cloud",
+            },
+            {
+                "status": "blocked",
+                "conclusion_status": "blocked",
+                "intent_type": "verify",
+                "expected_intent_type": "verify",
+                "routing_hit": True,
+                "citation_coverage": 0.0,
+                "cost_usd": 0.0,
+                "elapsed_s": 8.0,
+                "search_calls": 1,
+                "extract_calls": 0,
+                "credits": 0.0,
+                "credits_source": "not_billed",
+                "low_trust_downgrade": False,
+                "replay_material": False,
+                "failure_kinds": ["blocked"],
+                "data_source": "real",
+                "provider_name": "tavily",
+                "provider_kind": "cloud",
+            },
+            {
+                "status": "error",
+                "conclusion_status": None,
+                "error": "boom",
+                "failure_kinds": ["error"],
+                "data_source": "real",
+                "provider_name": "tavily",
+                "provider_kind": "cloud",
+            },
+        ]
+        meta = {
+            "data_source": "real",
+            "model": {"name": "fake-model"},
+            "retrieval": {"provider": "tavily", "kind": "cloud"},
+        }
+        metrics = compute_metrics(records, meta=meta)
+        self.assertEqual(metrics["completed"], 4)
+        self.assertEqual(metrics["errors"], 1)
+        self.assertEqual(metrics["decision_sufficiency_rate"], 0.25)
+        self.assertEqual(metrics["decision_sufficiency_rate_ok_only"], 0.25)
+        self.assertEqual(metrics["partial_rate"], 0.5)
+        self.assertEqual(metrics["blocked_rate"], 0.25)
+        self.assertEqual(metrics["status_distribution"]["error"], 1)
+        self.assertEqual(metrics["partial_breakdown"]["evidence_insufficient"], 1)
+        self.assertEqual(metrics["partial_breakdown"]["evidence_irrelevant"], 1)
+        self.assertEqual(metrics["avg_cost_usd"], 0.015)
+        self.assertEqual(metrics["total_credits"], 9.0)
+        self.assertEqual(metrics["avg_credits_per_task"], 2.25)
+        self.assertEqual(metrics["credits_source"], "provider_reported")
+        self.assertEqual(metrics["avg_search_calls"], 1.75)
+        self.assertEqual(metrics["avg_extract_calls"], 1.5)
+        self.assertEqual(metrics["p50_latency_s"], 4.0)
+        self.assertEqual(metrics["p95_latency_s"], 8.0)
+        cli_text = render_cli_summary(metrics)
+        self.assertIn("[链路指标]", cli_text)
+        self.assertIn("[质量指标 | data_source=real]", cli_text)
+        self.assertIn("决策充分率(ok-only)=25.0%", cli_text)
+        self.assertNotIn("mock 运行", cli_text)
+
+    def test_unclassified_partial_counts_unknown(self):
+        record = {
+            "status": "partial",
+            "conclusion_status": "partial",
+            "intent_type": "verify",
+            "expected_intent_type": "verify",
+            "routing_hit": True,
+            "citation_coverage": 1.0,
+            "cost_usd": 0.0,
+            "elapsed_s": 1.0,
+            "low_trust_downgrade": False,
+            "replay_material": False,
+            "data_source": "mock",
+            "provider_name": "mock",
+            "provider_kind": "mock",
+        }
+        metrics = compute_metrics([record], meta={"data_source": "mock"})
+        self.assertEqual(metrics["partial_breakdown"]["unknown"], 1)
+        self.assertEqual(metrics["partial_breakdown_rates"]["unknown"], 1.0)
+
+    def test_real_report_section_labels_without_mock_warning(self):
+        records = [
+            {
+                "task_id": "task_001",
+                "status": "partial",
+                "conclusion_status": "partial",
+                "partial_categories": ["evidence_insufficient"],
+                "intent_type": "verify",
+                "expected_intent_type": "verify",
+                "routing_hit": True,
+                "citation_coverage": 1.0,
+                "cost_usd": 0.01,
+                "elapsed_s": 2.0,
+                "search_calls": 2,
+                "extract_calls": 3,
+                "credits": 5.0,
+                "credits_source": "provider_reported",
+                "low_trust_downgrade": False,
+                "replay_material": False,
+                "verify_status_match_rate": 1.0,
+                "verify_confidence_delta": 0.0,
+                "failure_kinds": ["partial"],
+                "data_source": "real",
+                "model": "fake-model",
+                "provider_name": "tavily",
+                "provider_kind": "cloud",
+            }
+        ]
+        meta = {
+            "data_source": "real",
+            "model": {"name": "fake-model"},
+            "retrieval": {"provider": "tavily", "kind": "cloud"},
+        }
+        metrics = compute_metrics(records, meta=meta)
+        with tempfile.TemporaryDirectory() as tmp:
+            runs_dir = Path(tmp)
+            (runs_dir / "results.jsonl").write_text(
+                json.dumps(records[0], ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            (runs_dir / "metrics.json").write_text(
+                json.dumps(metrics, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            report = render_report(runs_dir)
+            self.assertIn("数据来源：real", report)
+            self.assertNotIn("数据来源：mock", report)
+            self.assertIn("data_source = real", report)
+            self.assertIn("未测（需人工抽检）", report)
+            self.assertNotIn("mock 运行", report)
+
+
+def _write_task(path: Path) -> None:
+    task = {
+        "task_id": "task_001",
+        "split": "dev",
+        "raw_intent": "核实睡眠不足是否会显著增加阿尔茨海默病风险",
+        "expected_intent_type": "verify",
+        "expected_methods_top3": ["m_claim_verify"],
+        "labeler": "tester",
+        "labeled_at": "2026-12-14",
+    }
+    path.write_text(json.dumps(task, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _clean_env(**updates) -> dict:
+    drop = {
+        "TAVILY_API_KEY",
+        "IC_PROVIDER",
+        "IC_MODEL",
+        "IC_ENV_FILE",
+        "IC_THINK",
+        "IC_NUM_CTX",
+        "IC_MAX_SOURCES",
+        "IC_RUNS_DIR",
+    }
+    env = {k: v for k, v in os.environ.items() if k not in drop}
+    env.update(updates)
+    return env
+
+
+class ProviderConfigTest(unittest.TestCase):
+    def test_dotenv_loading_and_env_precedence(self):
+        fake_key = "tvly-test-fake-secret-123"
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "# comment",
+                        f'export TAVILY_API_KEY="{fake_key}"',
+                        "IC_MODEL=dotenv-model",
+                        "IC_PROVIDER=tavily",
+                        "IC_THINK=true",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                _clean_env(IC_ENV_FILE=str(env_file)),
+                clear=True,
+            ):
+                config = Config.from_env()
+            self.assertEqual(config.tavily_api_key, fake_key)
+            self.assertEqual(config.model, "dotenv-model")
+            self.assertTrue(config.think)
+
+            with mock.patch.dict(
+                os.environ,
+                _clean_env(
+                    IC_ENV_FILE=str(env_file),
+                    TAVILY_API_KEY="tvly-test-env-secret-456",
+                    IC_MODEL="env-model",
+                ),
+                clear=True,
+            ):
+                config = Config.from_env()
+            self.assertEqual(config.tavily_api_key, "tvly-test-env-secret-456")
+            self.assertEqual(config.model, "env-model")
+
+    def test_missing_key_error_is_classified_and_creates_no_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tasks_file = tmp_path / "tasks.jsonl"
+            _write_task(tasks_file)
+            eval_dir = tmp_path / "eval"
+            env = _clean_env(IC_ENV_FILE=str(tmp_path / "missing.env"))
+            with mock.patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(MissingApiKeyError) as ctx:
+                    TavilyProvider(None)
+                self.assertEqual(ctx.exception.code, "missing_tavily_api_key")
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with (
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = cli_main(
+                        [
+                            "eval",
+                            "run",
+                            str(tasks_file),
+                            "--runs-dir",
+                            str(eval_dir),
+                        ]
+                    )
+            self.assertEqual(code, 1)
+            err = stderr.getvalue()
+            self.assertIn("missing_tavily_api_key", err)
+            self.assertIn("TAVILY_API_KEY", err)
+            self.assertNotIn("Traceback", err)
+            self.assertFalse(eval_dir.exists())
+
+    def test_fake_key_not_leaked_in_doctor_manifest_or_report(self):
+        fake_key = "tvly-test-fake-secret-do-not-leak-987"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_file = tmp_path / ".env"
+            env_file.write_text(
+                f"TAVILY_API_KEY={fake_key}\nIC_MODEL=fake-model\nIC_PROVIDER=tavily\n",
+                encoding="utf-8",
+            )
+
+            class FakeClient:
+                def list_models(self):
+                    return ["fake-model"]
+
+            with mock.patch.dict(
+                os.environ,
+                _clean_env(IC_ENV_FILE=str(env_file)),
+                clear=True,
+            ):
+                config = Config.from_env()
+                self.assertEqual(config.tavily_api_key, fake_key)
+                provider = TavilyProvider(config.tavily_api_key)
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with (
+                    mock.patch(
+                        "intentcompiler.cli._llm", return_value=FakeClient()
+                    ),
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = cli_main(["doctor"])
+                self.assertEqual(code, 0)
+                self.assertIn("Tavily Key  : 已设置", stdout.getvalue())
+                self.assertNotIn(fake_key, stdout.getvalue())
+                self.assertNotIn(fake_key, stderr.getvalue())
+
+            manifest = build_manifest(
+                run_id="run_test",
+                intent_id="int_test",
+                status="partial",
+                mode="live",
+                created_at="2026-12-16T00:00:00Z",
+                completed_at="2026-12-16T00:00:01Z",
+                config=Config(model="fake-model"),
+                llm=None,
+                provider=provider,
+                method_cards=[],
+                routing=None,
+                labels=None,
+                budget={
+                    "max_calls": 6,
+                    "max_cost_usd": 0.05,
+                    "used_calls": 0,
+                    "used_cost_usd": 0.0,
+                    "elapsed_s": 0.1,
+                },
+                cache_stats={
+                    "dir": "cache",
+                    "search_entries": 0,
+                    "extract_entries": 0,
+                    "hits": 0,
+                    "misses": 0,
+                },
+                artifacts={},
+                usage={
+                    "search_calls": 0,
+                    "extract_calls": 0,
+                    "credits": 0.0,
+                    "credits_source": "not_billed",
+                },
+            )
+            self.assertNotIn(fake_key, json.dumps(manifest, ensure_ascii=False))
+            Validator(_load_schema("run-manifest")).validate(manifest)
+
+            metrics = compute_metrics(
+                [],
+                meta={
+                    "data_source": "real",
+                    "model": {"name": "fake-model"},
+                    "retrieval": {"provider": "tavily", "kind": "cloud"},
+                },
+            )
+            self.assertNotIn(fake_key, json.dumps(metrics, ensure_ascii=False))
+
+    def test_tavily_usage_parsing_and_estimate(self):
+        provider = TavilyProvider("tvly-unit-test-fake")
+        with mock.patch.object(
+            provider,
+            "_post",
+            return_value={
+                "results": [
+                    {
+                        "url": "https://example.com/a",
+                        "title": "a",
+                        "content": "c",
+                        "score": 0.5,
+                    }
+                ],
+                "usage": {"credits": 2},
+            },
+        ):
+            results = provider.search("q")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(provider.last_usage["credits"], 2.0)
+        self.assertEqual(provider.last_usage["source"], "provider_reported")
+
+        with mock.patch.object(
+            provider,
+            "_post",
+            return_value={
+                "results": [
+                    {
+                        "url": "https://example.com/a",
+                        "title": "a",
+                        "content": "c",
+                        "score": 0.5,
+                    }
+                ]
+            },
+        ):
+            provider.search("q")
+        self.assertEqual(provider.last_usage["credits"], 1.0)
+        self.assertEqual(
+            provider.last_usage["source"], "estimated_from_calls"
+        )
+
+        with mock.patch.object(
+            provider,
+            "_post",
+            return_value={
+                "results": [
+                    {
+                        "url": "https://example.com/a",
+                        "raw_content": "full text",
+                    }
+                ],
+                "usage": {"credits": 1},
+            },
+        ):
+            pages = provider.extract(["https://example.com/a"])
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(provider.last_usage["credits"], 1.0)
+        self.assertEqual(provider.last_usage["source"], "provider_reported")
+
+
+class RunArtifactsM0Test(unittest.TestCase):
+    def test_mock_run_manifest_usage_and_offline_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Config(model="fake-model", runs_dir=Path(tmp) / "runs")
+            pipeline = VerifyPipeline(
+                FakeLLM(),
+                MockProvider(ROOT / "fixtures/mock"),
+                config=config,
+                methods=load_methods(),
+            )
+            result = pipeline.run(
+                "核实睡眠不足是否会显著增加阿尔茨海默病风险",
+                RunOptions(max_cloud_calls=6, max_sources=4),
+            )
+            manifest = read_manifest(result.run_dir)
+            usage = manifest["usage"]
+            self.assertGreaterEqual(usage["search_calls"], 1)
+            self.assertGreaterEqual(usage["extract_calls"], 1)
+            self.assertEqual(usage["credits"], 0.0)
+            self.assertEqual(usage["credits_source"], "mock_zero")
+            Validator(_load_schema("run-manifest")).validate(manifest)
+
+            evidence = json.loads(
+                (result.run_dir / "evidence.json").read_text(encoding="utf-8")
+            )
+            for call in evidence["tool_calls"]:
+                self.assertEqual(call["credits"], 0.0)
+                self.assertEqual(call["credits_source"], "mock_zero")
+
+            bundle = load_run(result.run_dir)
+            replayed = replay_offline(bundle)
+            target = load_run(Path(replayed["run_dir"]))
+            diff = diff_runs(bundle, target)
+            self.assertFalse(diff["material"])
+            self.assertEqual(
+                target.conclusion["partial_categories"],
+                ["unresolved_conflict"],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

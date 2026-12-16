@@ -136,6 +136,15 @@ VERIFY_SCHEMA = {
                         "items": {"type": "string", "pattern": "^ev_[a-z0-9_]+$"},
                     },
                     "gap_reason": {"type": "string"},
+                    "gap_category": {
+                        "type": "string",
+                        "enum": [
+                            "evidence_irrelevant",
+                            "evidence_insufficient",
+                            "unresolved_conflict",
+                            "unknown",
+                        ],
+                    },
                 },
                 "required": ["text", "status", "confidence", "evidence_refs"],
             },
@@ -192,7 +201,11 @@ VERIFY_SYSTEM = """你是 IntentCompiler 的核验器。你只能使用 <evidenc
 1. 默认只输出 1 条陈述，即待核验主张本身；只有主张里存在明确的并列、条件或分句结构时，才拆成多条。禁止把证据里的其他主题写成新陈述。
 2. 每条陈述必须能追溯到待核验主张；证据与主张无关时，只输出一条 unsupported。
 3. supported 或 conflicting 的每一条都必须给出 evidence_refs，格式如 ev_1；引用必须真实存在于证据清单。
-4. 没有可用证据时必须标 unsupported，并在 gap_reason 中说明缺什么。
+4. 没有可用证据时必须标 unsupported，并在 gap_reason 中说明缺什么；同时填写 gap_category：
+   - evidence_irrelevant：检索到的证据与待核验主张无关；
+   - evidence_insufficient：证据与主张相关但不足以支持/反驳；
+   - unresolved_conflict：证据相互冲突且无法判定；
+   - 无法判断时填 unknown。
 5. unsupported 的 confidence 不超过 0.3；confidence 表示证据强度，不是主张为真的主观概率。
 6. 观察性证据只能支持“相关”，不能支持“因果”。主张使用“导致 / 会显著增加 / 一定 / 必然”等因果或绝对措辞时，除非证据来自干预试验或机制研究，否则标 conflicting 或 unsupported，禁止标 supported。
 7. 结论只总结证据能支持的内容；不确定就说不确定。

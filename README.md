@@ -31,9 +31,20 @@ ollama pull qwen3.5:4b       # 24GB 内存可跑；也可换 qwen3.5:8b 等
 
 ### 2. 配置搜索
 
+推荐把 Key 写入仓库根 `.env`（已被 `.gitignore` 忽略；命令启动时自动读取，不会打印或写入报告/产物）：
+
 ```bash
-export TAVILY_API_KEY=tvly-...   # https://tavily.com 申请，有免费额度
+echo 'TAVILY_API_KEY=tvly-...' >> .env   # https://tavily.com 申请，有免费额度
 ```
+
+环境变量仍然兼容且优先级高于 `.env`；也可以用 `IC_ENV_FILE` 指向其他文件：
+
+```bash
+export TAVILY_API_KEY=tvly-...
+IC_ENV_FILE=/path/to/.env python3 -m intentcompiler eval run eval/tasks/dev.jsonl
+```
+
+缺少 Key 时，真实 provider（未加 `--provider mock`）会以错误码 `missing_tavily_api_key` 退出，不会创建评测产物或回退成 mock 基线。
 
 没有 Key 时可以用离线样例验证链路（LLM 仍然需要 Ollama）：
 
@@ -143,7 +154,7 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 45 项，离线，不需要 Ollama/Tavily
+python3 -m unittest discover -s tests -v   # 62 项，离线，不需要 Ollama/Tavily
 python3 scripts/validate.py                # 54 项：契约、示例、评测任务、30 张卡、交叉引用
 ```
 
@@ -203,29 +214,43 @@ python3 -m intentcompiler eval report evals/<eval_id>
 
 # 额外跑 verify 回放，计算状态一致率与置信度差（每条任务多一次模型调用）
 python3 -m intentcompiler eval run eval/tasks/dev.jsonl --provider mock --replay-mode verify
+
+# 真实检索基线（默认 provider=tavily；读取仓库根 .env 或 TAVILY_API_KEY）
+python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 ```
 
 > `replay offline` 完全不需要模型和网络；`replay verify/full` 与 `eval` 仍需要 Ollama。`--provider mock` 只替代搜索/抓取。
 
 `run` 新增 `--cache record|replay|live|auto`、`--seed` 与调试用 `--no-manifest`。旧 v0.1 运行目录没有 `run.json`，`replay` 会明确报错。
 
-评测指标包括意图类型准确率、路由 top-3 命中率、引用覆盖率、决策充分率、blocked/partial 率、成本与延迟分位、低可信降权率、离线回放通过率；`--replay-mode verify` 另外给出 verify 状态一致率与置信度差均值，报告按失败类型分组。`eval/tasks/dev.jsonl` 已放 20 条脱敏 dev 任务。
+评测报告（`report.md` / `metrics.json` / `report.json`）分为**链路指标**（意图类型准确率、路由 top-3 命中率、离线回放通过率、verify 状态一致率与置信度差）和**质量指标**（决策充分率、partial 率与构成、结论状态分布、引用覆盖率、低可信降权率、semantic_support_rate）。质量指标均带 `data_source = real|mock` 及模型/检索配置；mock 运行在 Markdown/CLI/JSON 中都有显眼标注，不能被误读为真实基线。
 
-2026-12-15 首轮基线（Ollama `qwen3.5:4b` + 20 条 dev 任务 + `--replay-mode verify`，`--provider mock` 只替代搜索/抓取）：
+口径定义：
 
-| 指标 | 结果 | 目标 |
+- `decision_sufficiency_rate`（ok-only）：仅结论 `status=ok` 记为决策充分；`partial` 记为不充分。同时给出 `partial_rate` 与 `ok/partial/blocked/needs_clarification/error` 状态分布。
+- `partial_breakdown`：按结论卡字段拆为 `evidence_irrelevant`（证据无关）、`evidence_insufficient`（证据不足）、`unresolved_conflict`（冲突未解），旧产物或模型未给出分类时单列 `unknown`；多标签计数。
+- `citation_coverage` 保留为**结构性指标**（检查 supported/conflicting 是否带 `evidence_refs`），不代表引用语义支持主张。
+- `semantic_support_rate` 在未做人工抽检前固定显示“未测（需人工抽检）”，不伪造数字。
+- 成本/延迟：每条任务记录 search/extract 调用次数、credits、工具层估算成本与墙钟时间；汇总平均单任务成本、平均 credits 与 P50/P95 延迟。mock 下 credits 如实为 0；真实 Provider 返回 `usage.credits` 时按返回值统计，否则按调用次数估算（search=1 / extract=1 credit）并注明口径。
+
+`eval/tasks/dev.jsonl` 已放 20 条脱敏 dev 任务。
+
+2026-12-15 首轮 mock 链路验证（Ollama `qwen3.5:4b` + 20 条 dev 任务 + `--replay-mode verify`，`--provider mock` 只替代搜索/抓取，`data_source=mock`）：
+
+| 指标 | 结果 | 目标 / 口径 |
 | --- | --- | --- |
 | 意图类型准确率 | 100.0% | ≥ 85% |
 | 路由 top-3 命中率 | 100.0% | ≥ 80% |
-| 引用覆盖率 | 100.0% | 100% |
-| 决策充分率 | 100.0% | ≥ 70% |
+| 引用覆盖率（结构性指标） | 100.0% | 100%；仅检查引用存在，不代表语义支持 |
+| 决策充分率（ok-only） | 0.0% | ≥ 70%；旧实现把 partial 记 2 分并误报 100%，已修正 |
 | partial 率 | 100.0% | 基线 |
+| semantic_support_rate | 未测（需人工抽检） | ≥ 70% |
 | P50 / P95 延迟 | 8.882s / 37.716s | 基线 |
 | 离线回放通过率 | 100.0% | ≥ 95% |
 | verify 状态一致率 | 100.0% | ≥ 90% |
 | verify 置信度差均值 | 0.000 | ≤ 0.05 |
 
-`mock` 检索固定为睡眠/阿尔茨海默病样例，非相关任务会得到“证据无关”的 `partial` 结论，因此 `partial=100%` 不代表真实检索质量；该轮验证的是意图、路由、核验、回放与评测链路。完整环境基线需设置 `TAVILY_API_KEY` 后去掉 `--provider mock` 重跑，详见 [`docs/v0.2-design.md`](docs/v0.2-design.md) §11。
+`mock` 检索固定为睡眠/阿尔茨海默病样例，非相关任务会得到不可决策的 `partial` 结论，因此 `partial=100%`、`decision_sufficiency_rate(ok-only)=0%`；该轮验证的是意图、路由、核验、回放与评测链路，不是真实检索基线。旧产物没有结构化 partial 分类字段，重跑或 `eval report` 时无法归类的条目计入 `unknown`。真实基线需在 Key 到位（写入仓库根 `.env` 或设置 `TAVILY_API_KEY`）后去掉 `--provider mock` 重跑，详见 [`docs/v0.2-design.md`](docs/v0.2-design.md) §11。
 
 其他候选方向（通用 `MethodRunner`、FTS5 + 向量检索、`m_draft` / `m_citation` 写作链）留到 v0.3+。
 

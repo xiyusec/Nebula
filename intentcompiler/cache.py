@@ -85,7 +85,23 @@ class CachedProvider:
         self.kind = provider.kind
         self.cost_per_search = provider.cost_per_search
         self.cost_per_extract = provider.cost_per_extract
+        self.credits_per_search = getattr(provider, "credits_per_search", 0.0)
+        self.credits_per_extract = getattr(provider, "credits_per_extract", 0.0)
         self.endpoint = getattr(provider, "endpoint", None)
+        self.last_usage: dict | None = None
+
+    def _fallback_usage(self, kind: str) -> dict:
+        if self.kind == "mock":
+            return {"credits": 0.0, "source": "mock_zero", "raw_usage": None}
+        default = (
+            self.credits_per_search if kind == "search" else self.credits_per_extract
+        )
+        return {
+            "credits": round(float(default), 6),
+            "source": "estimated_from_calls",
+            "raw_usage": None,
+            "note": "缓存条目未记录 usage，按调用次数估算",
+        }
 
     # -- search ------------------------------------------------------------
     def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
@@ -94,6 +110,7 @@ class CachedProvider:
         if self.mode in {"replay", "auto"}:
             entry = self.cache.get("search", key)
             if entry is not None:
+                self.last_usage = entry.get("usage") or self._fallback_usage("search")
                 return [
                     SearchResult(**item)
                     for item in entry.get("response", {}).get("results", [])
@@ -107,7 +124,9 @@ class CachedProvider:
         started = utc_now()
         if self.mode == "record":
             self.cache.misses += 1
+        self.last_usage = None
         hits = self.provider.search(query, max_results=max_results)
+        self.last_usage = getattr(self.provider, "last_usage", None)
         if self.mode in {"record", "auto"}:
             self.cache.put(
                 "search",
@@ -132,6 +151,7 @@ class CachedProvider:
                     "fetched_at": started,
                     "cost_usd": self.cost_per_search,
                     "latency_ms": 0,
+                    "usage": self.last_usage,
                 },
             )
         return hits
@@ -146,6 +166,7 @@ class CachedProvider:
         if self.mode in {"replay", "auto"}:
             entry = self.cache.get("extract", key)
             if entry is not None:
+                self.last_usage = entry.get("usage") or self._fallback_usage("extract")
                 return [Page(**item) for item in entry.get("response", {}).get("pages", [])]
             if self.mode == "replay":
                 raise CacheMissError(
@@ -156,7 +177,9 @@ class CachedProvider:
         started = utc_now()
         if self.mode == "record":
             self.cache.misses += 1
+        self.last_usage = None
         pages = self.provider.extract(urls, titles)
+        self.last_usage = getattr(self.provider, "last_usage", None)
         if self.mode in {"record", "auto"}:
             self.cache.put(
                 "extract",
@@ -174,6 +197,7 @@ class CachedProvider:
                     "fetched_at": started,
                     "cost_usd": self.cost_per_extract,
                     "latency_ms": 0,
+                    "usage": self.last_usage,
                 },
             )
         return pages

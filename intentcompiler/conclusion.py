@@ -4,6 +4,37 @@ from __future__ import annotations
 
 from .storage import utc_now
 
+GAP_CATEGORIES = (
+    "evidence_irrelevant",
+    "evidence_insufficient",
+    "unresolved_conflict",
+    "unknown",
+)
+
+
+def classify_partial_categories(conclusion: dict) -> list[str]:
+    """Derive partial categories from structured claim/conclusion fields.
+
+    - conflicting claim -> unresolved_conflict
+    - unsupported claim -> its gap_category (or unknown when absent)
+    - partial caused only by gaps (all claims supported) -> evidence_insufficient
+    """
+    if conclusion.get("status") != "partial":
+        return []
+    categories: set[str] = set()
+    for claim in conclusion.get("claims", []):
+        status = claim.get("status")
+        if status == "conflicting":
+            categories.add("unresolved_conflict")
+        elif status == "unsupported":
+            category = claim.get("gap_category")
+            categories.add(
+                category if category in GAP_CATEGORIES else "unknown"
+            )
+    if not categories:
+        categories.add("evidence_insufficient")
+    return [item for item in GAP_CATEGORIES if item in categories]
+
 
 def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
     return max(low, min(high, value))
@@ -116,6 +147,7 @@ def assemble_conclusion(
         confidence = _clamp(float(raw.get("confidence", 0.0)))
         refs = [ref for ref in raw.get("evidence_refs", []) if ref in valid_ids]
         gap = str(raw.get("gap_reason") or "").strip()[:500]
+        gap_category = str(raw.get("gap_category") or "").strip()
 
         if status in {"supported", "conflicting"} and not refs:
             status = "unsupported"
@@ -124,6 +156,8 @@ def assemble_conclusion(
         if status == "unsupported":
             refs = []
             gap = gap or "现有证据不足"
+            if gap_category not in GAP_CATEGORIES:
+                gap_category = "unknown"
         elif refs and all(trust_by_id[ref] == "low" for ref in refs):
             confidence = min(confidence, 0.45)
             low_trust_only.append(text[:40])
@@ -137,6 +171,7 @@ def assemble_conclusion(
         }
         if status == "unsupported":
             claim["gap_reason"] = gap
+            claim["gap_category"] = gap_category
         claims.append(claim)
 
     if not claims:
@@ -148,6 +183,7 @@ def assemble_conclusion(
                 "confidence": 0.0,
                 "evidence_refs": [],
                 "gap_reason": "模型未产出可核验主张",
+                "gap_category": "unknown",
             }
         ]
 
@@ -213,7 +249,7 @@ def assemble_conclusion(
         if replay.get("replay_mode"):
             audit["replay_mode"] = replay["replay_mode"]
 
-    return {
+    conclusion = {
         "schema_version": "0.1.0",
         "conclusion_id": f"con_{suffix}",
         "intent_id": intent["intent_id"],
@@ -245,6 +281,9 @@ def assemble_conclusion(
         "audit": audit,
         "value_judgment_deferred": True,
     }
+    if status == "partial":
+        conclusion["partial_categories"] = classify_partial_categories(conclusion)
+    return conclusion
 
 
 def blocked_conclusion(
@@ -302,6 +341,7 @@ def blocked_conclusion(
                 "confidence": 0.0,
                 "evidence_refs": [],
                 "gap_reason": "未获取到可引用的正文证据",
+                "gap_category": "evidence_insufficient",
             }
         ],
         "confidence": {

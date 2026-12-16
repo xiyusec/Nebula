@@ -80,6 +80,13 @@
     "used_cost_usd": 0.009,
     "elapsed_s": 42.1
   },
+  "usage": {
+    "search_calls": 1,
+    "extract_calls": 3,
+    "credits": 4.0,
+    "credits_source": "provider_reported",
+    "credits_note": "按 Provider 返回的 usage/credits 统计"
+  },
   "artifacts": {
     "intent": {
       "path": "intent.json",

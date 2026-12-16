@@ -89,6 +89,15 @@
         "status": { "enum": ["ok", "error", "timeout", "denied", "partial"] },
         "latency_ms": { "type": "integer", "minimum": 0 },
         "cost_usd": { "type": "number", "minimum": 0 },
+        "credits": { "type": "number", "minimum": 0 },
+        "credits_source": {
+          "enum": [
+            "provider_reported",
+            "estimated_from_calls",
+            "mock_zero",
+            "not_billed"
+          ]
+        },
         "error": { "type": "string" }
       }
     },
