@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import http.client
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -177,6 +178,8 @@ class TavilyProvider:
             raise ProviderError(f"Tavily HTTP {exc.code}: {body[:500]}") from exc
         except urllib.error.URLError as exc:
             raise ProviderError(f"Tavily 连接失败: {exc.reason}") from exc
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise ProviderError(f"Tavily 请求超时或网络错误: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise ProviderError(f"Tavily 返回了非 JSON 内容: {exc}") from exc
 
@@ -224,6 +227,8 @@ class TavilyProvider:
                 charset = resp.headers.get_content_charset() or "utf-8"
         except urllib.error.URLError as exc:
             raise ProviderError(f"抓取失败 {url}: {exc.reason}") from exc
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise ProviderError(f"抓取失败 {url}: {exc}") from exc
         text = raw.decode(charset, errors="replace")
         return html_to_text(text) if content_type == "text/html" else text.strip()
 

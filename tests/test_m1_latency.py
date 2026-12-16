@@ -7,10 +7,10 @@ from unittest import mock
 from test_pipeline import FakeLLM
 
 from intentcompiler.config import ROOT, Config
-from intentcompiler.llm import OllamaClient
+from intentcompiler.llm import LLMError, OllamaClient
 from intentcompiler.manifest import read_manifest
 from intentcompiler.pipeline.verify import RunOptions, VerifyPipeline
-from intentcompiler.providers import MockProvider
+from intentcompiler.providers import MockProvider, ProviderError, TavilyProvider
 from intentcompiler.replay import load_run, replay_offline, replay_verify
 from intentcompiler.routing import load_methods
 from intentcompiler.schema import Validator
@@ -245,6 +245,24 @@ class LatencyBudgetTest(unittest.TestCase):
                     (ROOT / "schemas/run-manifest.schema.json").read_text()
                 )
             ).validate(manifest)
+
+    def test_provider_and_llm_timeouts_are_classified(self):
+        provider = TavilyProvider("tvly-unit-test-fake")
+        with mock.patch(
+            "intentcompiler.providers.urllib.request.urlopen",
+            side_effect=TimeoutError("read timed out"),
+        ):
+            with self.assertRaises(ProviderError):
+                provider.search("q")
+            with self.assertRaises(ProviderError):
+                provider._fetch_fallback("https://example.com/x")
+        client = OllamaClient("http://127.0.0.1:1", "fake-model")
+        with mock.patch(
+            "intentcompiler.llm.urllib.request.urlopen",
+            side_effect=TimeoutError("read timed out"),
+        ):
+            with self.assertRaises(LLMError):
+                client._post({"model": "fake"})
 
     def test_legacy_degraded_replay_normalizes_old_conclusion(self):
         with tempfile.TemporaryDirectory() as tmp:

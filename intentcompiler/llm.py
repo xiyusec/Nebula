@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import http.client
 import urllib.error
 import urllib.request
 from typing import Callable
@@ -220,3 +221,5 @@ class OllamaClient:
                 f"无法连接 Ollama {self.host}: {exc.reason}。"
                 "请先运行 `ollama serve`，并确认模型已 pull。"
             ) from exc
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise LLMError(f"Ollama 请求超时或连接中断: {exc}") from exc
