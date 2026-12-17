@@ -163,8 +163,8 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 127 项，离线，不需要 Ollama/Tavily
-python3 scripts/validate.py                # 70 项：Schema、任务冻结/holdout/strata、摘要、标注、30 张卡等
+python3 -m unittest discover -s tests -v   # 129 项，离线，不需要 Ollama/Tavily
+python3 scripts/validate.py                # 74 项：Schema、任务冻结/holdout/strata、摘要、标注、30 张卡等
 ```
 
 端到端测试用 `FakeLLM` 注入确定性的意图与核验结果，用 `fixtures/mock` 模拟搜索/抓取，验证：
@@ -243,7 +243,7 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 - `citation_coverage` 保留为**结构性指标**（检查 supported/conflicting 是否带 `evidence_refs`），不代表引用语义支持主张。
 - `semantic_support_rate` 在未做人工抽检前固定显示“未测（需人工抽检）”，不伪造数字。
 - 成本/延迟：每条任务记录 search/extract 调用次数、credits、工具层估算成本与墙钟时间；汇总平均单任务成本、平均 credits 与 P50/P95 延迟。mock 下 credits 如实为 0；真实 Provider 返回 `usage.credits` 时按返回值统计，否则按调用次数估算（search=1 / extract=1 credit）并注明口径。
-- C6 因果措辞边界（方案 A / D6=A）：C6 规则是**提示词层业务约束**（`VERIFY_SYSTEM` 规则 6），不是确定性运行时校验；结论组装/Schema 不校验措辞，也不会拦截或降级模型输出的 `supported` 因果/绝对措辞主张；真实模型遵守度由 C2 语义抽检与真实基线重跑核验。M1 在结果/报告/摘要增加只诊断不改 status/verdict 的 `causal_wording_flagged` / `causal_wording_violation_count`，并在报告中区分“已知违规”与“词表边界需人工判定”；固定词表非穷尽（计数为下界）。规则全文/词表/否定边界/限制见 [`docs/v0.2-design.md`](docs/v0.2-design.md) §11。
+- C6 因果措辞边界（方案 A / D6=A）：C6 规则是**提示词层业务约束**（`VERIFY_SYSTEM` 规则 6），不是确定性运行时校验；结论组装/Schema 不校验措辞，也不会拦截或降级模型输出的 `supported` 因果/绝对措辞主张；真实模型遵守度由 C2 语义抽检与真实基线重跑核验。M1 在结果/报告/摘要增加只诊断不改 status/verdict 的 `causal_wording_flagged` / `causal_wording_violation_count`，并在报告中区分“已知违规”与“词表边界需人工判定”；固定词表非穷尽（计数为下界）。规则全文/词表/否定边界/限制见 [`docs/v0.2-design.md`](docs/v0.2-design.md) §11。**R2 授权例外**：owner item 6 决定的 `VERIFY_SYSTEM` 规则 3/6 最小边界澄清（conflicting 仅用于证据明确反驳；观察性证据不足因果应判 unsupported/evidence_insufficient）已实施，仅改提示词边界文案，不改契约/评测集/口径，详见 [`docs/v0.3-m1.md`](docs/v0.3-m1.md) §9。
 
 `eval/tasks/dev.jsonl` 已放 20 条脱敏 dev 任务。
 
@@ -276,6 +276,7 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 完整设计与验收记录见 [`docs/v0.3-m1.md`](docs/v0.3-m1.md)。要点：
 
 - **真实基线**（dev20，`evals/20261216T132801Z/`）：20/20 完成、0 error；**ok-only 75.0%（15/20）**（基线 15.0%，目标 ≥40%）；partial 25.0%（5/20 均为 evidence_insufficient）；verdict supported=4/refuted=11/insufficient=5；credits 120（6.0/任务）、成本 $0.0132/任务、P50/P95=41.812s/61.021s；verify 一致率 95.0%/置信度差 0.042；offline replay 20/20；C6 诊断 flagged tasks=`task_007`、`task_015`（只诊断）。
+- **R2 重跑基线（2026-12-17/18，VERIFY_SYSTEM 规则 3/6 澄清后；新 eval_id，旧产物/旧摘要/旧 C2 记录保留不动）**：dev20 `evals/20261217T170912Z/`（摘要 `reports/eval-summaries/20261217T170912Z.json`）：20/20、0 error，**ok-only 55.0%（11/20，仍 ≥40%）**，partial 40.0%（8/20 均 evidence_insufficient）、blocked 1（task_019）、verdict supported=1/refuted=9/mixed=1/insufficient=8/blocked=1、credits 114、成本 $0.01265、P50/P95=28.653/56.152s、verify 一致率 85.0%/置信度差 0.092、C6 flagged=`task_002`；holdout12 `evals/20261217T172449Z/`（摘要 `reports/eval-summaries/20261217T172449Z.json`）：12/12、0 error，ok-only 50.0%（6/12，≥30% guardrail）、partial 50.0%、credits 71、P50/P95=41.62/60.042s、verify 91.7%/0.051、C6 flagged=`task_h01_health_supported`。**`task_001` 已由 ok/refuted 转为 partial/insufficient（claim unsupported + gap_category=evidence_insufficient，gap_reason 指出缺人类干预试验；模型输出保留 evidence_refs）**；新运行 `semantic_support_rate=null/not_measured`（未重新人工主标，不搬旧 64.0%）；旧运行 75.0%/91.7% 与 64.0% 仅作历史记录。详见 `docs/v0.3-m1.md` §9。
 - **holdout guardrail**（`evals/20261216T134615Z/`，D4 非阻断）：12/12 完成、0 error；ok-only 91.7%（11/12），与 dev 差距 16.7pp ≤20pp；12 条标签已由 owner 按草稿标签确认写回（2026-12-16，`labeler="xy"`）；5 条草稿 stratum 与实际 verdict 不一致（h01/h02/h07/h10/h12）按 owner 决定保留并列为非阻断说明（不重跑、不改指标）。
 - **C2 抽检（已测量，2026-12-18）**：`eval sample <eval_dir> --n 10 --seed 42 --out <sheet.jsonl>` 生成分层+强制纳入 C6 flagged 任务的工作表；`eval report <eval_dir> --annotations <file>` 回写 `semantic_support_rate` 等指标。owner 主标注（primary，`eval/annotations/20261216T132801Z.jsonl`）与测试工程师盲复核（review，`eval/annotations/20261216T132801Z.review.jsonl`）各 25 对已入库：**`semantic_support_rate=64.0%（16/25）`，未达 ≥70% 目标**；partial=16.0%（4/25）、unsupported=8.0%（2/25）、wrong_status=12.0%（3/25）；盲复核一致率 56.0%（14/25）。如实披露，不自动推翻 ok-only 75.0%（15/20）主指标；分析与改进建议见 [`docs/v0.3-m1.md`](docs/v0.3-m1.md) §7。本次 dev 抽样清单：`eval/annotations/20261216T132801Z.sample-manifest.json`（10 条任务、25 引用对；forced task_015/task_007）。
 - **摘要入库**：`eval summary <eval_dir> [--annotations ...] --out reports/eval-summaries/<eval_id>.json`；dev/holdout 两份摘要已入库并通过 `validate.py` 校验（脱敏，无 raw/URL/Key/绝对路径；`metrics.retention` 含清理统计且 warnings 中的本机路径已脱敏）。
@@ -283,7 +284,7 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 - **保留期清理**：`IC_RAW_RETENTION_DAYS=14`（0 关闭），`run`/`eval run` 抓取前自动清过期 `raw/*.txt`；`python3 -m intentcompiler cleanup [--root ...] [--include-cache] [--apply] [--json]` 默认 dry-run；不删核心产物；清 raw 后 `replay offline` 仍可用。
 - **延迟预算（D2 owner 覆盖）**：软 90s / 硬 120s；verify 解码上限 768（其余 2048）；超软预算停止新增 search/extract，核验前剩余 <20s 输出结构化降级卡（不再变成 error）；`verify_user.as_of` 日期化以稳定 replay prompt_hash。
 - **CI**：`.github/workflows/ci.yml` 在 push/PR 运行 `make test` + `make validate`（Python 3.12，无 secrets/网络模型）；`make ci` 可本地复现。
-- **测试/校验**：`make test` 127 tests OK；`make validate` 70 checks / 0 errors（新增 2 份入库标注各贡献 1 项标注校验）。
+- **测试/校验**：`make test` 129 tests OK；`make validate` 74 checks / 0 errors（在 127/70 基础上新增 R2 2 项回归测试与 2 份新运行摘要校验）。
 
 ### M1 新增/变更命令速查
 
