@@ -163,7 +163,7 @@ runs/run_20261211T093000123456Z_int_20261211_ab12cd/
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v   # 126 项，离线，不需要 Ollama/Tavily
+python3 -m unittest discover -s tests -v   # 127 项，离线，不需要 Ollama/Tavily
 python3 scripts/validate.py                # 70 项：Schema、任务冻结/holdout/strata、摘要、标注、30 张卡等
 ```
 
@@ -283,7 +283,7 @@ python3 -m intentcompiler eval run eval/tasks/dev.jsonl --replay-mode verify
 - **保留期清理**：`IC_RAW_RETENTION_DAYS=14`（0 关闭），`run`/`eval run` 抓取前自动清过期 `raw/*.txt`；`python3 -m intentcompiler cleanup [--root ...] [--include-cache] [--apply] [--json]` 默认 dry-run；不删核心产物；清 raw 后 `replay offline` 仍可用。
 - **延迟预算（D2 owner 覆盖）**：软 90s / 硬 120s；verify 解码上限 768（其余 2048）；超软预算停止新增 search/extract，核验前剩余 <20s 输出结构化降级卡（不再变成 error）；`verify_user.as_of` 日期化以稳定 replay prompt_hash。
 - **CI**：`.github/workflows/ci.yml` 在 push/PR 运行 `make test` + `make validate`（Python 3.12，无 secrets/网络模型）；`make ci` 可本地复现。
-- **测试/校验**：`make test` 126 tests OK；`make validate` 70 checks / 0 errors（新增 2 份入库标注各贡献 1 项标注校验）。
+- **测试/校验**：`make test` 127 tests OK；`make validate` 70 checks / 0 errors（新增 2 份入库标注各贡献 1 项标注校验）。
 
 ### M1 新增/变更命令速查
 
