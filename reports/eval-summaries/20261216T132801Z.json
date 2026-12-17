@@ -1,7 +1,7 @@
 {
   "schema_version": "0.3.0",
   "eval_id": "20261216T132801Z",
-  "created_at": "2026-12-16T14:15:17Z",
+  "created_at": "2026-12-17T16:21:27Z",
   "decision_rule_version": "0.3.0",
   "data_source": "real",
   "model": {
@@ -22,7 +22,7 @@
     "max_cost_usd": 0.05
   },
   "code": {
-    "git_commit": "faf4d65d6d7877d124ec3241a97fcf8f612ce86a",
+    "git_commit": "2c99c8428a99277b62f167832dcf7b2ccd4bd47e",
     "dirty": false
   },
   "tasks": 20,
@@ -60,14 +60,14 @@
     },
     "citation_coverage": 1.0,
     "citation_coverage_kind": "structural",
-    "semantic_support_rate": null,
-    "semantic_support_status": "not_measured",
-    "semantic_support_note": "未测（需人工抽检）",
-    "semantic_support_pairs": 0,
-    "semantic_support_tasks": 0,
-    "semantic_support_partial_rate": null,
-    "semantic_support_wrong_status_rate": null,
-    "semantic_support_agreement": null,
+    "semantic_support_rate": 0.64,
+    "semantic_support_status": "measured",
+    "semantic_support_note": "人工抽检：support/引用对（16/25，目标 ≥70%）",
+    "semantic_support_pairs": 25,
+    "semantic_support_tasks": 10,
+    "semantic_support_partial_rate": 0.16,
+    "semantic_support_wrong_status_rate": 0.12,
+    "semantic_support_agreement": 0.56,
     "low_trust_downgrade_rate": 0.0,
     "p50_latency_s": 41.812,
     "p95_latency_s": 61.021,
@@ -103,7 +103,7 @@
           "blocked": 0,
           "unknown": 0
         },
-        "semantic_support_rate": null
+        "semantic_support_rate": 0.64
       }
     },
     "causal_wording_violation_count": 2,
@@ -406,10 +406,42 @@
       "failure_kinds": []
     }
   ],
-  "annotations": null,
+  "annotations": {
+    "task_ids": [
+      "task_001",
+      "task_005",
+      "task_006",
+      "task_007",
+      "task_009",
+      "task_012",
+      "task_013",
+      "task_014",
+      "task_015",
+      "task_020"
+    ],
+    "pairs": 25,
+    "primary_pairs": 25,
+    "review_pairs": 25,
+    "semantic_support_rate": 0.64,
+    "partial_rate": 0.16,
+    "wrong_status_rate": 0.12,
+    "agreement": 0.56,
+    "labelers": [
+      "owner",
+      "tester"
+    ],
+    "roles": [
+      "primary",
+      "review"
+    ],
+    "files": [
+      "eval/annotations/20261216T132801Z.jsonl",
+      "eval/annotations/20261216T132801Z.review.jsonl"
+    ]
+  },
   "notes": [
     "decision_rule_version=0.3.0：supported=支持；conflicting=证据反驳（可决策）；unsupported=不可决策；ok 当且仅当全部主张可决策且无阻断缺口。",
-    "semantic_support_rate 未测（需人工抽检）；未标注前不伪造数值。",
+    "semantic_support_rate 已由人工标注计算。",
     "C6 D6=A：causal_wording_flagged 仅诊断 supported 主张的疑似因果/绝对措辞，不改变 status/verdict；固定词表非穷尽，计数为下界。",
     "holdout guardrail 非阻断（D4）：目标 ok-only ≥30% 或与 dev 差距 ≤20pp。"
   ]
