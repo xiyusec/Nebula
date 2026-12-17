@@ -791,6 +791,117 @@ class AnnotationsM1Test(unittest.TestCase):
             self.assertIn("100.0%", report_md)
             self.assertTrue(metrics["annotations_file"])
 
+    def test_report_notes_and_conclusion_semantic_measured_vs_not_measured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eval_dir = _make_eval_dir(Path(tmp), _six_plus_ten_plus_one_specs())
+            with contextlib.redirect_stdout(
+                io.StringIO()
+            ), contextlib.redirect_stderr(io.StringIO()):
+                code = cli_main(["eval", "report", str(eval_dir)])
+            self.assertEqual(code, 0)
+            report_json = json.loads((eval_dir / "report.json").read_text())
+            report_md = (eval_dir / "report.md").read_text()
+            self.assertEqual(report_json["semantic_support_status"], "not_measured")
+            self.assertEqual(
+                report_json["notes"]["semantic_support_rate"],
+                "未测（需人工抽检）",
+            )
+            self.assertIn("semantic_support_rate 未测（需人工抽检）", report_md)
+
+            annotations = self._annotations_for(
+                eval_dir,
+                [
+                    {"task_id": "task_supported_0", "label": "support"},
+                    {"task_id": "task_supported_1", "label": "partial"},
+                ],
+            )
+            with contextlib.redirect_stdout(
+                io.StringIO()
+            ), contextlib.redirect_stderr(io.StringIO()):
+                code = cli_main(
+                    [
+                        "eval",
+                        "report",
+                        str(eval_dir),
+                        "--annotations",
+                        str(annotations),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            metrics = json.loads((eval_dir / "metrics.json").read_text())
+            report_json = json.loads((eval_dir / "report.json").read_text())
+            report_md = (eval_dir / "report.md").read_text()
+            summary = build_eval_summary(eval_dir)
+            self.assertEqual(metrics["semantic_support_status"], "measured")
+            self.assertEqual(metrics["semantic_support_rate"], 0.5)
+            note = report_json["notes"]["semantic_support_rate"]
+            self.assertNotIn("未测", note)
+            self.assertEqual(
+                note,
+                "人工抽检：support/引用对（1/2，目标 ≥70%）；未达 ≥70% 目标",
+            )
+            self.assertIn("| semantic_support_rate | 50.0% | ≥ 70%；未达目标 |", report_md)
+            self.assertIn(
+                "semantic_support_rate=50.0%（严格口径 support/引用对；目标 ≥70%；未达 ≥70% 目标）",
+                report_md,
+            )
+            self.assertIn(
+                "semantic_support_rate=50.0%（2 引用对）未达 ≥70% 目标，不能宣称语义支持达标。",
+                report_md,
+            )
+            self.assertNotIn("未测（需人工抽检）", report_md)
+            self.assertEqual(summary["metrics"]["semantic_support_status"], "measured")
+            self.assertEqual(summary["metrics"]["semantic_support_rate"], 0.5)
+            self.assertTrue(
+                any(
+                    note in summary_note and "未达 ≥70% 目标" in summary_note
+                    for summary_note in summary["notes"]
+                ),
+                summary["notes"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eval_dir = _make_eval_dir(
+                Path(tmp),
+                [
+                    {
+                        "task_id": "task_supported_0",
+                        "status": "ok",
+                        "verdict": "supported",
+                        "claims": [
+                            _claim("c1", "supported", refs=["ev_1"])
+                        ],
+                    }
+                ],
+            )
+            annotations = self._annotations_for(
+                eval_dir,
+                [{"task_id": "task_supported_0", "label": "support"}],
+            )
+            with contextlib.redirect_stdout(
+                io.StringIO()
+            ), contextlib.redirect_stderr(io.StringIO()):
+                code = cli_main(
+                    [
+                        "eval",
+                        "report",
+                        str(eval_dir),
+                        "--annotations",
+                        str(annotations),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            report_json = json.loads((eval_dir / "report.json").read_text())
+            report_md = (eval_dir / "report.md").read_text()
+            self.assertIn(
+                "达到 ≥70% 目标", report_json["notes"]["semantic_support_rate"]
+            )
+            self.assertIn(
+                "semantic_support_rate=100.0%（1 引用对）达到 ≥70% 目标。",
+                report_md,
+            )
+            self.assertNotIn("未达 ≥70% 目标", report_md)
+
     def test_summary_schema_and_redaction(self):
         with tempfile.TemporaryDirectory() as tmp:
             eval_dir = _make_eval_dir(

@@ -210,6 +210,26 @@ def _low_trust_downgraded(
     return any("低可信来源" in gap for gap in conclusion.get("gaps", []))
 
 
+def _semantic_target_status(metrics: dict) -> str | None:
+    if metrics.get("semantic_support_status") != "measured":
+        return None
+    rate = metrics.get("semantic_support_rate")
+    if rate is None:
+        return None
+    return "达到 ≥70% 目标" if float(rate) >= 0.7 else "未达 ≥70% 目标"
+
+
+def semantic_support_report_note(metrics: dict) -> str:
+    """Unified semantic_support_rate note for report.json/report.md/summary."""
+    if metrics.get("semantic_support_status") != "measured":
+        return SEMANTIC_SUPPORT_NOTE
+    note = metrics.get("semantic_support_note") or (
+        "已由人工标注计算：support/引用对"
+    )
+    status = _semantic_target_status(metrics)
+    return f"{note}；{status}" if status else note
+
+
 def _record_low_trust_downgraded(record: dict) -> bool:
     if isinstance(record.get("low_trust_downgraded"), bool):
         return bool(record["low_trust_downgraded"])
@@ -1078,7 +1098,7 @@ def build_report_artifact(
         ),
         "partial_breakdown": PARTIAL_BREAKDOWN_NOTE,
         "citation_coverage": CITATION_COVERAGE_NOTE,
-        "semantic_support_rate": SEMANTIC_SUPPORT_NOTE,
+        "semantic_support_rate": semantic_support_report_note(metrics),
         "credits": metrics.get("credits_note"),
         "causal_wording_diagnostic": (
             "causal_wording_flagged 仅诊断 supported 主张的疑似因果/绝对措辞，"
@@ -1563,7 +1583,11 @@ def build_eval_summary(
         "supported=支持；conflicting=证据反驳（可决策）；"
         "unsupported=不可决策；ok 当且仅当全部主张可决策且无阻断缺口。",
         (
-            "semantic_support_rate 已由人工标注计算。"
+            (
+                "semantic_support_rate："
+                + semantic_support_report_note(effective)
+                + "。"
+            )
             if effective.get("semantic_support_status") == "measured"
             else "semantic_support_rate 未测（需人工抽检）；未标注前不伪造数值。"
         ),
@@ -1891,6 +1915,13 @@ def render_report(runs_dir: Path) -> str:
     )
     semantic = metrics.get("semantic_support_rate")
     semantic_text = SEMANTIC_SUPPORT_NOTE if semantic is None else _pct(semantic)
+    semantic_target = "≥ 70%；未做人工抽检前不伪造数字"
+    if semantic is not None:
+        semantic_target = (
+            "≥ 70%；达到目标"
+            if float(semantic) >= 0.7
+            else "≥ 70%；未达目标"
+        )
     breakdown = metrics.get("partial_breakdown") or {}
     breakdown_rates = metrics.get("partial_breakdown_rates") or {}
     lines.extend(
@@ -1919,7 +1950,7 @@ def render_report(runs_dir: Path) -> str:
             f"| blocked 率 | {_pct(metrics.get('blocked_rate'))} | 基线 |",
             f"| 结论状态分布 | {status_text} | 基线（ok/partial/blocked/needs_clarification/error） |",
             f"| 引用覆盖率（结构性指标） | {_pct(metrics.get('citation_coverage'))} | 100%；仅检查 evidence_refs 是否存在，不代表语义支持 |",
-            f"| semantic_support_rate | {semantic_text} | ≥ 70%；未做人工抽检前不伪造数字 |",
+            f"| semantic_support_rate | {semantic_text} | {semantic_target} |",
             f"| 低可信降权率 | {_pct(metrics.get('low_trust_downgrade_rate'))} | 基线 |",
             "",
             "### partial 构成",
@@ -2005,9 +2036,10 @@ def render_report(runs_dir: Path) -> str:
         ]
     )
     if metrics.get("semantic_support_status") == "measured":
+        semantic_status = _semantic_target_status(metrics) or "状态未知"
         lines.extend(
             [
-                f"- semantic_support_rate={_pct(semantic)}（严格口径 support/引用对；目标 ≥70%）",
+                f"- semantic_support_rate={_pct(semantic)}（严格口径 support/引用对；目标 ≥70%；{semantic_status}）",
                 f"- 引用对={metrics.get('semantic_support_pairs')}；"
                 f"任务数={metrics.get('semantic_support_tasks')}；"
                 f"partial 比例={metrics.get('semantic_support_partial_rate')}；"
@@ -2216,6 +2248,17 @@ def render_report(runs_dir: Path) -> str:
     if semantic is None:
         lines.append(
             "- semantic_support_rate 未测（需人工抽检），不能据此给出语义支持达标结论。"
+        )
+    elif float(semantic) >= 0.7:
+        lines.append(
+            f"- semantic_support_rate={_pct(semantic)}"
+            f"（{metrics.get('semantic_support_pairs', 0)} 引用对）达到 ≥70% 目标。"
+        )
+    else:
+        lines.append(
+            f"- semantic_support_rate={_pct(semantic)}"
+            f"（{metrics.get('semantic_support_pairs', 0)} 引用对）"
+            "未达 ≥70% 目标，不能宣称语义支持达标。"
         )
     if metrics.get("errors"):
         lines.append(f"- 有 {metrics['errors']} 条任务报错，需逐条排查。")
