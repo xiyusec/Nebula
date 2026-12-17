@@ -1,7 +1,7 @@
 {
   "schema_version": "0.3.0",
   "eval_id": "20261216T132801Z",
-  "created_at": "2026-12-17T16:52:58Z",
+  "created_at": "2026-12-17T16:53:10Z",
   "decision_rule_version": "0.3.0",
   "data_source": "real",
   "model": {
@@ -22,8 +22,8 @@
     "max_cost_usd": 0.05
   },
   "code": {
-    "git_commit": "59020ada87cdd37ea58e95a4fd9de864dc4fe424",
-    "dirty": true
+    "git_commit": "ec79c9a2ced2ac4d7aef3968e3aa3c862b921626",
+    "dirty": false
   },
   "tasks": 20,
   "completed": 20,
