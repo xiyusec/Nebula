@@ -284,6 +284,150 @@ class PartialClassificationTest(unittest.TestCase):
         self.assertIn("除非证据来自干预试验或机制研究", VERIFY_SYSTEM)
         self.assertIn("禁止标 supported", VERIFY_SYSTEM)
 
+    def test_r2_verify_system_conflicting_vs_unsupported_boundary(self):
+        self.assertIn(
+            "conflicting 仅用于引用证据方向明确反驳该主张（证据与主张相反）",
+            VERIFY_SYSTEM,
+        )
+        self.assertIn("不得判 conflicting", VERIFY_SYSTEM)
+        self.assertIn(
+            "应判 unsupported 且 gap_category=evidence_insufficient",
+            VERIFY_SYSTEM,
+        )
+        self.assertIn(
+            "在 gap_reason 中写明缺什么（如缺少干预试验/机制研究证据）",
+            VERIFY_SYSTEM,
+        )
+        self.assertIn(
+            "观察性证据只能支持“相关”，不能支持“因果”", VERIFY_SYSTEM
+        )
+        self.assertIn("除非证据来自干预试验或机制研究", VERIFY_SYSTEM)
+        self.assertIn("禁止标 supported", VERIFY_SYSTEM)
+        self.assertIn(
+            "仅在证据方向明确反驳主张时标 conflicting", VERIFY_SYSTEM
+        )
+
+    def test_r2_task_001_style_observational_unsupported_pipeline(self):
+        tasks = {
+            task["task_id"]: task
+            for task in load_tasks(ROOT / "eval/tasks/dev.jsonl")
+        }
+        task = tasks["task_001"]
+        cited_refs = ["ev_1", "ev_2", "ev_4"]
+        gap_reason = (
+            "引用证据方向与主张一致，但仅为观察性研究，"
+            "缺少干预试验/机制研究证据，不足以支持因果/绝对措辞。"
+        )
+
+        class ObservationalUnsupportedLLM(FakeLLM):
+            def json_call(
+                self,
+                *,
+                system,
+                user,
+                schema,
+                validate=None,
+                retries=0,
+                **kwargs,
+            ):
+                obj = super().json_call(
+                    system=system,
+                    user=user,
+                    schema=schema,
+                    validate=validate,
+                    retries=retries,
+                    **kwargs,
+                )
+                if "overall_confidence" in schema.get("properties", {}):
+                    obj = {
+                        **obj,
+                        "conclusion": (
+                            "观察性证据仅支持睡眠不足与痴呆风险升高相关，"
+                            "不足以证明因果。"
+                        ),
+                        "claims": [
+                            {
+                                "text": "睡眠不足会显著增加阿尔茨海默病风险",
+                                "status": "unsupported",
+                                "confidence": 0.2,
+                                "evidence_refs": cited_refs,
+                                "gap_reason": gap_reason,
+                                "gap_category": "evidence_insufficient",
+                            }
+                        ],
+                        "overall_confidence": 0.3,
+                        "confidence_basis": "观察性证据不足以支持因果结论。",
+                        "gaps": [],
+                    }
+                    if validate:
+                        validate(obj)
+                return obj
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            eval_dir = tmp_path / "eval"
+            summary = run_tasks(
+                [task],
+                llm=ObservationalUnsupportedLLM(),
+                provider=MockProvider(ROOT / "fixtures/mock"),
+                config=Config(model="fake-model", runs_dir=tmp_path / "runs"),
+                options=RunOptions(max_cloud_calls=6, max_sources=4),
+                runs_dir=eval_dir,
+            )
+            record = summary["records"][0]
+            self.assertEqual(record["status"], "partial")
+            self.assertEqual(record["conclusion_status"], "partial")
+            self.assertEqual(record["decision_verdict"], "insufficient")
+            self.assertFalse(record["decision_sufficient"])
+            self.assertEqual(record["decision_score"], 0)
+            self.assertEqual(
+                record["partial_categories"], ["evidence_insufficient"]
+            )
+            self.assertIn("partial", record["failure_kinds"])
+            self.assertEqual(
+                summary["metrics"]["decision_sufficiency_rate_ok_only"], 0.0
+            )
+            self.assertEqual(
+                summary["metrics"]["verdict_distribution"]["insufficient"], 1
+            )
+
+            run_dir = Path(record["run_dir"])
+            conclusion = json.loads(
+                (run_dir / "conclusion.json").read_text(encoding="utf-8")
+            )
+            Validator(self.schema).validate(conclusion)
+            claim = conclusion["claims"][0]
+            self.assertEqual(claim["status"], "unsupported")
+            self.assertEqual(claim["gap_category"], "evidence_insufficient")
+            self.assertEqual(claim["gap_reason"], gap_reason)
+            self.assertLessEqual(claim["confidence"], 0.3)
+            # Owner boundary: JSON contract/schema is unchanged, so the
+            # conclusion schema still requires unsupported claims to carry no
+            # evidence_refs; the model's cited refs remain in model_outputs
+            # and the evidence pack retains the cited evidence items.
+            self.assertEqual(claim["evidence_refs"], [])
+            self.assertIn(gap_reason, conclusion["gaps"])
+
+            evidence = json.loads(
+                (run_dir / "evidence.json").read_text(encoding="utf-8")
+            )
+            evidence_ids = {item["evidence_id"] for item in evidence["items"]}
+            for ref in cited_refs:
+                self.assertIn(ref, evidence_ids)
+            model_outputs = [
+                json.loads(path.read_text(encoding="utf-8"))
+                for path in sorted((run_dir / "model_outputs").glob("*.json"))
+            ]
+            verify_output = next(
+                item for item in model_outputs if item.get("call") == "verify"
+            )
+            parsed_claim = verify_output["parsed"]["claims"][0]
+            self.assertEqual(parsed_claim["status"], "unsupported")
+            self.assertEqual(
+                parsed_claim["gap_category"], "evidence_insufficient"
+            )
+            self.assertEqual(parsed_claim["evidence_refs"], cited_refs)
+
     def test_c6_disclosure_fixed_vocabulary_and_negation(self):
         for text in [
             "睡眠不足会显著增加阿尔茨海默病风险",
